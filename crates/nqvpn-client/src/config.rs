@@ -4,7 +4,7 @@
 //! handed down at join.
 
 use anyhow::{Context, Result};
-use nqvpn_proto::joinapi::JoinTls;
+use nqvpn_proto::joinapi::{JoinTls, Resolve};
 use nqvpn_proto::token::Token;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,10 @@ pub struct ClientConfig {
     pub token: Option<String>,
     #[serde(default)]
     pub token_file: Option<PathBuf>,
+    /// Dial another address for the coordinator:
+    /// `["<host>:<port>:<to-host>:<to-port>"]`. `--resolve` replaces it.
+    #[serde(default)]
+    pub resolve: Vec<String>,
     /// Skip coordinator certificate verification. Default false: the
     /// token pins the coordinator's certificate (self-signed) or it is
     /// verified against the system roots (CA-signed). Set true only to
@@ -129,6 +133,7 @@ impl Default for ClientConfig {
         ClientConfig {
             token: None,
             token_file: None,
+            resolve: Vec::new(),
             trust_any_cert: false,
             ca: None,
             ca_cert: None,
@@ -184,6 +189,13 @@ impl ClientConfig {
         }
     }
 
+    /// The `resolve` rules: `cli` (from `--resolve`) if any, else the
+    /// config's.
+    pub fn resolve(&self, cli: &[String]) -> Result<Vec<Resolve>> {
+        let rules = if cli.is_empty() { &self.resolve } else { cli };
+        rules.iter().map(|s| s.parse().map_err(|e| anyhow::anyhow!("resolve {s:?}: {e}"))).collect()
+    }
+
     /// The route policy `[routes]` describes.
     pub fn route_policy(&self) -> nqvpn_endpoint::peers::RoutePolicy {
         match &self.routes.allow {
@@ -237,6 +249,16 @@ mod tests {
         assert!(!m.tls.trust_any_cert);
         assert!(m.tls.pinned_fps.is_empty());
         assert_eq!(c.state_dir, d_state());
+    }
+
+    #[test]
+    fn resolve_rules_come_from_the_command_line_else_the_config() {
+        let c: ClientConfig = toml::from_str("resolve = [\"c:8443:f:9443\", \"c:14433:f:14433\"]\n").unwrap();
+        assert_eq!(c.resolve(&[]).unwrap().len(), 2);
+        let r = c.resolve(&["c:8443:g:1".to_string()]).unwrap();
+        assert_eq!((r.len(), r[0].to_host.as_str()), (1, "g"));
+        assert!(c.resolve(&["c:8443:g".to_string()]).is_err());
+        assert!(ClientConfig::default().resolve(&[]).unwrap().is_empty());
     }
 
     #[test]

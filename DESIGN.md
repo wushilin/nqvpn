@@ -178,6 +178,10 @@ secret is what a machine holds, inside its **token** —
 lookup key, not a bearer of configuration: the coordinator maps the
 secret to the member (network, name, role) and to everything the
 operator configured for it. Tokens do not expire; they are regenerated.
+A client may dial another address for the coordinator locally (`resolve` /
+`--resolve`, per `host:port`, join and control plane alike). Only the
+socket changes: name, pin and chain checks stay the coordinator's, and SNI
+is omitted on a redirected connection.
 The 32-bit node id is the wire identity, assigned by the coordinator at
 the member's first join, durable for the life of the record, never
 reused, and never written anywhere by a person.
@@ -611,5 +615,6 @@ token_file = "/etc/nqvpn/relay.token"
 token_file = "/etc/nqvpn/client.token"   # or: nqvpn-client --token "nqv1.…"
 state_dir  = "/var/lib/nqvpn-client"
 # tun_name = "nqvpn0"
+# resolve = ["coord.example.com:8443:cn-fwd.example.com:9443"]   # or --resolve, repeatable
 # relay_via = "sg-relay=cn-fwd.example.com:44449"   # or --relay-via
 ```

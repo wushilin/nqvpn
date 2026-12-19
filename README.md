@@ -327,6 +327,25 @@ Unset, every published prefix is accepted except ones wider than `/8`
 accepted (OS routes and the in-tunnel table alike); refusals are logged as
 warnings. `--route-all`'s catch-all is the client's own and unaffected.
 
+### Reaching the coordinator through a port forward
+
+If the coordinator's address is blocked from where a client is, forward
+its two ports through a host that is not, and tell the client to dial that
+host instead, as with curl's `--connect-to`:
+
+```sh
+nqvpn-client --token-file /etc/nqvpn/client.token \
+  --resolve coord.example.com:8443:cn-fwd.example.com:9443 \
+  --resolve coord.example.com:14433:cn-fwd.example.com:14433
+# or in client.toml:  resolve = ["coord.example.com:8443:cn-fwd.example.com:9443", "…"]
+```
+
+The first rule is the HTTPS join (TCP), the second the QUIC control port
+(UDP). The left side is the coordinator exactly as the token names it. The
+token and the certificate check are unchanged, so the forward must pass
+bytes through, not terminate TLS. Redirected connections send no SNI, so
+the coordinator's name is not visible in the handshake.
+
 ### Reaching a relay through a forwarder
 
 When some clients reach a relay poorly — say the relay is abroad and
@@ -352,7 +371,7 @@ unaffected. `--relay-via` outranks the preferred relay; if the forwarder
 is unreachable the client uses the fleet as usual and moves back once it
 answers again. Under `--route-all` the forwarder's address is pinned to
 the real gateway like any relay's. The client still talks to the
-coordinator directly. `configs/systemd/nqvpn-forward.service` runs it as
+coordinator directly, unless `--resolve` says otherwise. `configs/systemd/nqvpn-forward.service` runs it as
 an unprivileged service.
 
 Change anything about a member in the UI — its address, the LAN it routes,

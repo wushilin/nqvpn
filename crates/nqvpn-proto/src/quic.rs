@@ -364,12 +364,15 @@ pub fn coordinator_verifier(
 }
 
 /// A quinn client config for the coordinator control plane, honoring the
-/// member's trust settings (mirrors the HTTPS join).
+/// member's trust settings (mirrors the HTTPS join). `send_sni = false`
+/// keeps the coordinator's name out of the handshake; the certificate is
+/// verified against it all the same.
 pub fn coordinator_client_config(
     id: &TlsIdentity,
     pinned_fps: &[String],
     trust_any: bool,
     extra_ca: &[CertificateDer<'static>],
+    send_sni: bool,
     keepalive_secs: u64,
 ) -> Result<quinn::ClientConfig, TlsSetupError> {
     let verifier = coordinator_verifier(pinned_fps, trust_any, extra_ca)?;
@@ -378,6 +381,7 @@ pub fn coordinator_client_config(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(id.cert_chain(), id.private_key())?;
+    tls.enable_sni = send_sni;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(|e| TlsSetupError::Quic(e.to_string()))?));
     cfg.transport_config(transport(keepalive_secs));
@@ -421,41 +425,60 @@ mod tests {
         let other_cert = CertificateDer::from(other.cert_der.clone());
 
         // trust-any: connects regardless.
-        let cfg = coordinator_client_config(&member, &[], true, &[], 5).unwrap();
+        let cfg = coordinator_client_config(&member, &[], true, &[], true, 5).unwrap();
         assert!(handshakes(&coord, cfg).await.is_ok(), "trust_any accepts any cert");
 
         // strict + the coordinator's own cert pinned: connects.
-        let cfg = coordinator_client_config(&member, &[], false, std::slice::from_ref(&coord_cert), 5).unwrap();
+        let cfg = coordinator_client_config(&member, &[], false, std::slice::from_ref(&coord_cert), true, 5).unwrap();
         assert!(handshakes(&coord, cfg).await.is_ok(), "strict + correct cert connects");
 
         // strict + a different cert: rejected (a MITM presenting its own
         // certificate fails).
-        let cfg = coordinator_client_config(&member, &[], false, &[other_cert], 5).unwrap();
+        let cfg = coordinator_client_config(&member, &[], false, &[other_cert], true, 5).unwrap();
         assert!(handshakes(&coord, cfg).await.is_err(), "strict rejects a cert that is not the coordinator's");
 
         // strict + no CA at all: a self-signed coordinator is not in the
         // platform roots, so it is rejected too.
-        let cfg = coordinator_client_config(&member, &[], false, &[], 5).unwrap();
+        let cfg = coordinator_client_config(&member, &[], false, &[], true, 5).unwrap();
         assert!(handshakes(&coord, cfg).await.is_err(), "strict with no CA rejects the self-signed coordinator");
 
         // Multi-pin (rotation): trusting BOTH the old and the new
         // fingerprint accepts a server presenting either one.
         let next = TlsIdentity::generate("coord-next").unwrap();
         let pins = vec![fingerprint_der(&coord.cert_der), fingerprint_der(&next.cert_der)];
-        let cfg = coordinator_client_config(&member, &pins, false, &[], 5).unwrap();
+        let cfg = coordinator_client_config(&member, &pins, false, &[], true, 5).unwrap();
         assert!(handshakes(&coord, cfg).await.is_ok(), "old cert still accepted");
-        let cfg = coordinator_client_config(&member, &pins, false, &[], 5).unwrap();
+        let cfg = coordinator_client_config(&member, &pins, false, &[], true, 5).unwrap();
         assert!(handshakes(&next, cfg).await.is_ok(), "new cert accepted before any member drops the old pin");
 
         // trust-any never overrides a pin or a CA: with the token's
         // fingerprint present, a different certificate is refused.
         let pin = vec![fingerprint_der(&coord.cert_der)];
-        let cfg = coordinator_client_config(&member, &pin, true, &[], 5).unwrap();
+        let cfg = coordinator_client_config(&member, &pin, true, &[], true, 5).unwrap();
         assert!(handshakes(&coord, cfg).await.is_ok(), "trust_any + pin accepts the pinned cert");
-        let cfg = coordinator_client_config(&member, &pin, true, &[], 5).unwrap();
+        let cfg = coordinator_client_config(&member, &pin, true, &[], true, 5).unwrap();
         assert!(handshakes(&other, cfg).await.is_err(), "trust_any must not discard the pin");
-        let cfg = coordinator_client_config(&member, &[], true, std::slice::from_ref(&coord_cert), 5).unwrap();
+        let cfg = coordinator_client_config(&member, &[], true, std::slice::from_ref(&coord_cert), true, 5).unwrap();
         assert!(handshakes(&other, cfg).await.is_err(), "trust_any must not discard a provided CA");
+    }
+
+    #[tokio::test]
+    async fn the_coordinators_name_is_sent_only_when_asked() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (coord, member) = (TlsIdentity::generate("coord").unwrap(), TlsIdentity::generate("member").unwrap());
+        let pin = vec![fingerprint_der(&coord.cert_der)];
+        for (send_sni, want) in [(true, Some("coord.example.com".to_string())), (false, None)] {
+            let srv = quinn::Endpoint::server(server_config(&coord, 1).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = srv.local_addr().unwrap();
+            let accept = tokio::spawn(async move {
+                let conn = srv.accept().await.unwrap().await.unwrap();
+                conn.handshake_data().unwrap().downcast::<quinn::crypto::rustls::HandshakeData>().unwrap().server_name
+            });
+            let mut cep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            cep.set_default_client_config(coordinator_client_config(&member, &pin, false, &[], send_sni, 5).unwrap());
+            let _conn = cep.connect(addr, "coord.example.com").unwrap().await.unwrap();
+            assert_eq!(accept.await.unwrap(), want, "send_sni = {send_sni}");
+        }
     }
 
     /// The bug this constant exists to prevent: quinn's default

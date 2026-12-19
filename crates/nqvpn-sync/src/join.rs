@@ -4,7 +4,7 @@
 use nqvpn_proto::api::{JoinRequest, JoinResponse};
 use nqvpn_proto::credential::Claims;
 use nqvpn_proto::identity::TlsIdentity;
-use nqvpn_proto::joinapi::{self, JoinError, JoinTls};
+use nqvpn_proto::joinapi::{self, JoinError, JoinTls, Resolve};
 use nqvpn_proto::seal::StaticKeys;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,11 +19,14 @@ pub struct MemberConfig {
     pub coordinator: String,
     pub secret: String,
     pub tls: JoinTls,
+    /// Other addresses to dial for the coordinator's (`--resolve`), for
+    /// the join and the control plane alike.
+    pub resolve: Vec<Resolve>,
 }
 
 impl MemberConfig {
     pub fn from_token(token: &nqvpn_proto::token::Token, tls: JoinTls) -> MemberConfig {
-        MemberConfig { coordinator: token.coordinator.clone(), secret: token.secret.clone(), tls }
+        MemberConfig { coordinator: token.coordinator.clone(), secret: token.secret.clone(), tls, resolve: Vec::new() }
     }
 
     pub fn request(&self, identity: &TlsIdentity, keys: &StaticKeys) -> JoinRequest {
@@ -32,7 +35,7 @@ impl MemberConfig {
 }
 
 pub fn join_once(cfg: &MemberConfig, identity: &TlsIdentity, keys: &StaticKeys) -> Result<JoinResponse, JoinError> {
-    joinapi::join(&cfg.coordinator, &cfg.request(identity, keys), &cfg.tls)
+    joinapi::join(&cfg.coordinator, &cfg.request(identity, keys), &cfg.tls, &cfg.resolve)
 }
 
 /// Join, retrying until it succeeds. Never returns an error.

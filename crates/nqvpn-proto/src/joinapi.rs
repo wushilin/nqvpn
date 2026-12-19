@@ -96,6 +96,61 @@ impl JoinTls {
     }
 }
 
+/// `<host>:<port>:<to-host>:<to-port>` (`--resolve`): dial the second
+/// address whenever the coordinator is to be reached at the first — for a
+/// port forward in front of one that is blocked from here. Only the socket
+/// changes: the URL, the certificate's name and the pin stay the
+/// coordinator's. The one difference on the wire is that the handshake
+/// carries no SNI, since a name that is blocked is often blocked there too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolve {
+    pub host: String,
+    pub port: u16,
+    pub to_host: String,
+    pub to_port: u16,
+}
+
+impl std::str::FromStr for Resolve {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Resolve, String> {
+        /// `host:port` or `[v6]:port` off the front, and what follows it.
+        fn take(s: &str) -> Option<(String, u16, &str)> {
+            let (host, rest) = match s.strip_prefix('[') {
+                Some(v6) => {
+                    let (h, rest) = v6.split_once(']')?;
+                    h.parse::<std::net::Ipv6Addr>().ok()?;
+                    (h, rest.strip_prefix(':')?)
+                }
+                None => s.split_once(':')?,
+            };
+            let (port, rest) = rest.split_once(':').unwrap_or((rest, ""));
+            let port = port.parse().ok().filter(|p| *p != 0)?;
+            let ok = !host.is_empty() && !host.contains(|c: char| c.is_whitespace() || c == '/');
+            ok.then(|| (host.to_string(), port, rest))
+        }
+        take(s.trim())
+            .and_then(|(host, port, rest)| {
+                let (to_host, to_port, end) = take(rest)?;
+                end.is_empty().then_some(Resolve { host, port, to_host, to_port })
+            })
+            .ok_or_else(|| "expected <host>:<port>:<to-host>:<to-port> (IPv6 in [brackets])".into())
+    }
+}
+
+impl std::fmt::Display for Resolve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let b = |h: &str| if h.contains(':') { format!("[{h}]") } else { h.to_string() };
+        write!(f, "{}:{}:{}:{}", b(&self.host), self.port, b(&self.to_host), self.to_port)
+    }
+}
+
+impl Resolve {
+    /// The first rule for `host:port`, if any.
+    pub fn find<'a>(rules: &'a [Resolve], host: &str, port: u16) -> Option<&'a Resolve> {
+        rules.iter().find(|r| r.port == port && r.host.eq_ignore_ascii_case(host))
+    }
+}
+
 /// `https://host[:port][/...]` -> (host, port). Only https is accepted:
 /// the secret travels in this request.
 pub fn parse_url(url: &str) -> Result<(String, u16), JoinError> {
@@ -127,7 +182,7 @@ pub fn control_addr(api_url: &str, control_port: u16) -> Result<String, JoinErro
     Ok(if host.contains(':') { format!("[{host}]:{control_port}") } else { format!("{host}:{control_port}") })
 }
 
-fn tls_config(tls: &JoinTls) -> Result<Arc<rustls::ClientConfig>, JoinError> {
+fn tls_config(tls: &JoinTls, send_sni: bool) -> Result<Arc<rustls::ClientConfig>, JoinError> {
     let provider = crate::quic::provider();
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -136,7 +191,8 @@ fn tls_config(tls: &JoinTls) -> Result<Arc<rustls::ClientConfig>, JoinError> {
     // channels trust the coordinator identically.
     let extra = tls.extra_ca().map_err(JoinError::Tls)?;
     let verifier = crate::quic::coordinator_verifier(&tls.pinned_fps, tls.trust_any_cert, &extra).map_err(|e| JoinError::Tls(e.to_string()))?;
-    let cfg = builder.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth();
+    let mut cfg = builder.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth();
+    cfg.enable_sni = send_sni;
     Ok(Arc::new(cfg))
 }
 
@@ -160,16 +216,20 @@ fn connect_any(host: &str, port: u16) -> Result<TcpStream, JoinError> {
     Err(JoinError::Connect(format!("{host}:{port}"), last))
 }
 
-pub fn join(api: &str, req: &JoinRequest, tls: &JoinTls) -> Result<JoinResponse, JoinError> {
+pub fn join(api: &str, req: &JoinRequest, tls: &JoinTls, resolve: &[Resolve]) -> Result<JoinResponse, JoinError> {
     let (host, port) = parse_url(api)?;
     let body = serde_json::to_string(req)?;
-    let sock = connect_any(&host, port)?;
+    let via = Resolve::find(resolve, &host, port);
+    let sock = match via {
+        Some(r) => connect_any(&r.to_host, r.to_port)?,
+        None => connect_any(&host, port)?,
+    };
     sock.set_read_timeout(Some(Duration::from_secs(20)))?;
     sock.set_write_timeout(Some(Duration::from_secs(20)))?;
 
     let server_name = rustls::pki_types::ServerName::try_from(host.clone())
         .map_err(|e| JoinError::Tls(format!("server name {host:?}: {e}")))?;
-    let conn = rustls::ClientConnection::new(tls_config(tls)?, server_name)
+    let conn = rustls::ClientConnection::new(tls_config(tls, via.is_none())?, server_name)
         .map_err(|e| JoinError::Tls(e.to_string()))?;
     let mut stream = rustls::StreamOwned::new(conn, sock);
 
@@ -286,6 +346,47 @@ mod tests {
     }
 
     #[test]
+    fn resolve_rules_parse_match_and_print() {
+        let r: Resolve = "coord.example:8443:203.0.113.7:9443".parse().unwrap();
+        assert_eq!((r.host.as_str(), r.port, r.to_host.as_str(), r.to_port), ("coord.example", 8443, "203.0.113.7", 9443));
+        let v6: Resolve = "[fd00::1]:8443:[2001:db8::2]:9443".parse().unwrap();
+        assert_eq!((v6.host.as_str(), v6.to_host.as_str()), ("fd00::1", "2001:db8::2"));
+        assert_eq!(v6.to_string(), "[fd00::1]:8443:[2001:db8::2]:9443");
+        let rules = [r.clone(), v6];
+        assert_eq!(Resolve::find(&rules, "Coord.Example", 8443), Some(&r));
+        assert_eq!(Resolve::find(&rules, "coord.example", 14433), None, "the port is part of the match");
+        for bad in ["", "h:1", "h:1:g", "h:1:g:", "h:1:g:2:3", "h:x:g:2", ":1:g:2", "h:1::2", "h:0:g:2", "h:1:g:0", "fd00::1:8443:g:2", "https://h:1:g:2", "[h]:1:g:2"] {
+            assert!(bad.parse::<Resolve>().is_err(), "{bad}");
+        }
+    }
+
+    /// The first bytes a join sends when dialing a listener of ours.
+    fn client_hello(url: impl Fn(u16) -> String, rule: impl Fn(u16) -> Vec<Resolve>) -> Vec<u8> {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            buf.truncate(n);
+            buf
+        });
+        let req = JoinRequest { secret: "s".into(), pubkey: String::new(), cert_fingerprint: String::new() };
+        assert!(join(&url(port), &req, &JoinTls::default(), &rule(port)).is_err(), "the listener hangs up");
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn a_redirected_join_changes_only_the_port_if_asked_and_never_names_the_host() {
+        let names_host = |hello: &[u8]| hello.windows(9).any(|w| w == b"localhost");
+        let direct = client_hello(|p| format!("https://localhost:{p}"), |_| Vec::new());
+        assert!(names_host(&direct), "a direct join sends SNI as usual");
+        // Same host, another port: nothing listens on port 1.
+        let via = client_hello(|_| "https://localhost:1".into(), |p| vec![format!("localhost:1:localhost:{p}").parse().unwrap()]);
+        assert!(!via.is_empty() && !names_host(&via), "a redirected join sends no SNI");
+    }
+
+    #[test]
     fn terminal_codes_stop_retrying() {
         let terminal = JoinError::Rejected { status: 403, code: ErrorCode::ClientDisabled, message: String::new() };
         assert!(terminal.is_terminal());
@@ -329,8 +430,8 @@ mod tests {
 
     #[test]
     fn strict_mode_builds_a_root_store() {
-        assert!(tls_config(&JoinTls { trust_any_cert: false, ca_pem: None, ca_cert: None, pinned_fps: Vec::new() }).is_ok());
-        assert!(tls_config(&JoinTls { trust_any_cert: true, ..JoinTls::default() }).is_ok());
+        assert!(tls_config(&JoinTls { trust_any_cert: false, ca_pem: None, ca_cert: None, pinned_fps: Vec::new() }, true).is_ok());
+        assert!(tls_config(&JoinTls { trust_any_cert: true, ..JoinTls::default() }, true).is_ok());
         assert!(!JoinTls::default().trust_any_cert, "verification is the default");
     }
 }

@@ -8,6 +8,7 @@ use nqvpn_client::client::{Client, ClientReconciler};
 use nqvpn_client::config::{warn_if_exposed, ClientConfig, TokenOverride};
 use nqvpn_endpoint::tun::TunDevice;
 use nqvpn_proto::identity::TlsIdentity;
+use nqvpn_proto::joinapi::Resolve;
 use nqvpn_proto::seal::StaticKeys;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -38,6 +39,14 @@ struct Cli {
     /// the config). Keep it mode 600.
     #[arg(long)]
     token_file: Option<PathBuf>,
+    /// Dial <TO-HOST>:<TO-PORT> whenever the coordinator is to be reached at
+    /// <HOST>:<PORT>, e.g. a port forward in front of a coordinator that is
+    /// blocked from here. The token, the coordinator's name and its
+    /// certificate check are unchanged; SNI is not sent. Repeat it: one for
+    /// the HTTPS port (TCP), one for the QUIC control port (UDP, 14433 by
+    /// default). Replaces the config's resolve.
+    #[arg(long, value_name = "HOST:PORT:TO-HOST:TO-PORT")]
+    resolve: Vec<String>,
     /// Send ALL traffic through the tunnel (like OpenVPN's redirect-gateway):
     /// installs the 0.0.0.0/1 + 128.0.0.0/1 (and ::/1 + 8000::/1) default
     /// override and pins the coordinator/relay transport and the system
@@ -107,7 +116,20 @@ async fn run(cli: Cli) -> Result<i32> {
     if cfg.token.is_some() {
         warn_if_exposed(&cli.config, "the config file");
     }
-    let member = Arc::new(cfg.member_from(&token)?);
+    let mut member = cfg.member_from(&token)?;
+    member.resolve = cfg.resolve(&cli.resolve)?;
+    let member = Arc::new(member);
+    let (coord_host, coord_port) = nqvpn_proto::joinapi::parse_url(&member.coordinator)?;
+    for r in &member.resolve {
+        if r.host.eq_ignore_ascii_case(&coord_host) {
+            tracing::info!(rule = %r, "dialing another address for the coordinator");
+        } else {
+            tracing::warn!(rule = %r, coordinator = %coord_host, "this resolve rule is not for the token's coordinator; it has no effect");
+        }
+    }
+    if !member.resolve.is_empty() && Resolve::find(&member.resolve, &coord_host, coord_port).is_none() {
+        tracing::warn!("no resolve rule for {coord_host}:{coord_port} (TCP): the join goes there directly");
+    }
     let relay_via = cfg.relay_via(cli.relay_via.as_deref())?;
     let identity = TlsIdentity::load_or_create(&cfg.state_dir, "nqvpn-client").context("loading TLS certificate")?;
     let keys = StaticKeys::load_or_create(&cfg.state_dir).map_err(|e| anyhow::anyhow!("loading static keys: {e}"))?;
@@ -185,15 +207,26 @@ async fn run(cli: Cli) -> Result<i32> {
         tracing::info!(relay = %v.relay, forwarder = %v.addr, "reaching this relay through a forwarder");
     }
     client.set_relay_via(relay_via);
-    if let Ok((host, _)) = nqvpn_proto::joinapi::parse_url(&member.coordinator) {
+    if !member.resolve.is_empty() && Resolve::find(&member.resolve, &coord_host, joined.control_port).is_none() {
+        tracing::warn!("no resolve rule for {coord_host}:{} (UDP): the control session goes there directly", joined.control_port);
+    }
+    // The hosts actually dialed for the coordinator: join and control plane.
+    let mut coord_hosts: Vec<&str> = [coord_port, joined.control_port]
+        .iter()
+        .map(|p| Resolve::find(&member.resolve, &coord_host, *p).map_or(coord_host.as_str(), |r| r.to_host.as_str()))
+        .collect();
+    coord_hosts.dedup();
+    let mut underlay = Vec::new();
+    for host in coord_hosts {
         // Async: the runtime is single-threaded, and a blocking lookup
         // would stall it for as long as the resolver takes.
-        match tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host.as_str(), 443u16))).await {
-            Ok(Ok(it)) => client.set_underlay(it.map(|s| s.ip()).collect()),
+        match tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, 443u16))).await {
+            Ok(Ok(it)) => underlay.extend(it.map(|s| s.ip())),
             Ok(Err(e)) => tracing::warn!(%host, "cannot resolve the coordinator; it will not be protected from member routes: {e}"),
             Err(_) => tracing::warn!(%host, "resolving the coordinator timed out; it will not be protected from member routes"),
         }
     }
+    client.set_underlay(underlay);
     if let Some(t) = cli.trace {
         client.engine.set_trace(Some(t));
         tracing::info!(target = %t, "tracing packets to this destination");

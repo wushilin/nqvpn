@@ -62,6 +62,7 @@ struct Coord {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     endpoint: quinn::Endpoint,
     api_port: u16,
+    cert_pem: String,
 }
 
 impl Coord {
@@ -114,7 +115,7 @@ impl Coord {
             let server = axum_server::from_tcp_rustls(listener, tls).expect("test coordinator listener");
             let _ = server.serve(app.into_make_service_with_connect_info::<SocketAddr>()).await;
         }));
-        Coord { state, tasks, endpoint, api_port }
+        Coord { state, tasks, endpoint, api_port, cert_pem: identity.cert_pem().to_string() }
     }
 
     /// Stop everything: sessions drop, ports free. Like a process exit,
@@ -181,7 +182,7 @@ fn member(coord_url: &str, node_id: NodeId, role: Role) -> Arc<MemberConfig> {
     };
     // No token here, so no pin: trust the test coordinator's
     // self-signed certificate explicitly (no longer the default).
-    Arc::new(MemberConfig { coordinator: coord_url.to_string(), secret: secret_of(&name), tls: nqvpn_proto::joinapi::JoinTls { trust_any_cert: true, ..Default::default() } })
+    Arc::new(MemberConfig { coordinator: coord_url.to_string(), secret: secret_of(&name), tls: nqvpn_proto::joinapi::JoinTls { trust_any_cert: true, ..Default::default() }, resolve: Vec::new() })
 }
 
 async fn join(cfg: &Arc<MemberConfig>, id: &TlsIdentity, keys: &StaticKeys) -> JoinResponse {
@@ -1397,5 +1398,62 @@ async fn a_forwarder_to_the_wrong_relay_fails_the_certificate_pin() -> Result<()
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_ne!(a.dialed().as_deref(), Some(forwarder.as_str()), "never attached through a forwarder that delivers to the wrong relay");
     drop(r1);
+    Ok(())
+}
+
+/// `--resolve`: the coordinator's own address is unreachable; the join and
+/// the control plane go through plain TCP and UDP port forwards instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_reaches_a_blocked_coordinator_through_port_forwards() -> Result<()> {
+    let (w, _) = World::new(&[], &[10]).await;
+    let (api, quic) = (w.api_port, w.quic_port);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tcp_port = tcp.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut a, _)) = tcp.accept().await {
+            let mut b = tokio::net::TcpStream::connect(("127.0.0.1", api)).await.unwrap();
+            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut a, &mut b).await });
+        }
+    });
+    let udp_port = port();
+    let _fwd = start_forwarder(udp_port, quic).await;
+
+    let mut cfg = (*member("https://blocked.invalid:8443", 10, Role::Client)).clone();
+    cfg.resolve = vec![
+        format!("blocked.invalid:8443:127.0.0.1:{tcp_port}").parse().unwrap(),
+        format!("blocked.invalid:{quic}:127.0.0.1:{udp_port}").parse().unwrap(),
+    ];
+    // The token's pin, not trust-any: it must hold through the forwards.
+    let pem = w.coord().cert_pem.clone();
+    cfg.tls = nqvpn_proto::joinapi::JoinTls { pinned_fps: nqvpn_proto::quic::cert_fingerprints_from_pem(pem.as_bytes()), ..Default::default() };
+    let cfg = Arc::new(cfg);
+    let (identity, keys) = (TlsIdentity::generate("client10").unwrap(), StaticKeys::generate().unwrap());
+    let joined = tokio::time::timeout(Duration::from_secs(10), join(&cfg, &identity, &keys)).await?;
+    let node_id = joined.node_id;
+    let client = Client::new(&joined, identity.clone(), keys.clone(), FakeTun::new(joined.mtu), Arc::new(RouteSet::new(RecordingProgrammer::default())), None, false, None);
+    let sync = tokio::spawn(nqvpn_sync::run_member(cfg, identity, keys, joined, client.view.clone(), client.clone(), client.link.clone(), client.clone()));
+    wait_until("the control plane is up through the forward", Duration::from_secs(20), || w.coord().online(node_id) && client.view.gen() > 0).await?;
+    sync.abort();
+    Ok(())
+}
+
+/// A forward is trusted with delivery only: one that leads to a server with
+/// another certificate is refused, even with `trust_any_cert`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_to_another_server_fails_the_certificate_pin() -> Result<()> {
+    let (w, _) = World::new(&[], &[10]).await;
+    let mut cfg = (*member("https://blocked.invalid:8443", 10, Role::Client)).clone();
+    cfg.resolve = vec![format!("blocked.invalid:8443:127.0.0.1:{}", w.api_port).parse().unwrap()];
+    let (identity, keys) = (TlsIdentity::generate("client10").unwrap(), StaticKeys::generate().unwrap());
+    let mut attempt = |pins: Vec<String>| {
+        cfg.tls.pinned_fps = pins;
+        let (cfg, identity, keys) = (cfg.clone(), identity.clone(), keys.clone());
+        tokio::task::spawn_blocking(move || nqvpn_sync::join::join_once(&cfg, &identity, &keys))
+    };
+    let someone_else = TlsIdentity::generate("someone-else").unwrap().fingerprint();
+    let refused = attempt(vec![someone_else]).await?;
+    assert!(matches!(refused, Err(nqvpn_proto::joinapi::JoinError::Tls(_))), "{refused:?}");
+    let right = nqvpn_proto::quic::cert_fingerprints_from_pem(w.coord().cert_pem.as_bytes());
+    assert!(attempt(right).await?.is_ok(), "the same redirect works with the coordinator's own pin");
     Ok(())
 }

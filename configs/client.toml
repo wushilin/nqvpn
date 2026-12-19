@@ -15,6 +15,12 @@ state_dir = "/var/lib/nqvpn-client"
 # trust_any_cert = true           # set only to deliberately skip verification
 # ca = "/etc/nqvpn/coord-ca.pem"  # extra CA file, if you verify a private CA
 
+# Dial another address for the coordinator, e.g. a port forward where the
+# original is blocked: "<host>:<port>:<to-host>:<to-port>". Its name and
+# certificate check are unchanged. One rule for the HTTPS port (TCP), one
+# for the QUIC control port (UDP). --resolve replaces this list.
+# resolve = ["coord.example.com:8443:cn-fwd.example.com:9443", "coord.example.com:14433:cn-fwd.example.com:14433"]
+
 # Reach one relay through a forwarder (nqvpn-forward) that is easier to get
 # to from here, instead of its published address. The relay's certificate
 # is still verified end to end. If the forwarder is down the client falls

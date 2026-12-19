@@ -249,6 +249,8 @@ pub struct SessionParams {
     /// How to trust the coordinator's certificate — the same settings
     /// the HTTPS join used, so both channels trust it identically.
     pub tls: nqvpn_proto::joinapi::JoinTls,
+    /// Other addresses to dial for `control_addr` (`--resolve`).
+    pub resolve: Vec<nqvpn_proto::joinapi::Resolve>,
 }
 
 fn app_close(conn: &quinn::Connection) -> Option<(u32, String)> {
@@ -275,14 +277,20 @@ pub async fn run_session(
     facts: Arc<dyn LocalFacts>,
     handle: Arc<LinkHandle>,
 ) -> Result<()> {
-    let host = params
+    let (host, port) = params
         .control_addr
         .rsplit_once(':')
-        .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
-        .unwrap_or("coord")
-        .to_string();
+        .map(|(h, p)| (h.trim_matches(|c| c == '[' || c == ']'), p.parse().unwrap_or(0)))
+        .unwrap_or(("coord", 0));
+    // Only the socket moves: the certificate is still the coordinator's.
+    let via = nqvpn_proto::joinapi::Resolve::find(&params.resolve, host, port);
+    let host = host.to_string();
     let addrs = tokio::task::spawn_blocking({
-        let a = params.control_addr.clone();
+        let a = match via {
+            Some(r) if r.to_host.contains(':') => format!("[{}]:{}", r.to_host, r.to_port),
+            Some(r) => format!("{}:{}", r.to_host, r.to_port),
+            None => params.control_addr.clone(),
+        };
         move || resolve(&a)
     })
     .await??;
@@ -298,7 +306,7 @@ pub async fn run_session(
         // extra CA — unless `trust_any_cert` deliberately turns that off.
         let extra_ca = params.tls.extra_ca().map_err(|e| anyhow!("ca: {e}"))?;
         ep.set_default_client_config(
-            nqvpn_proto::quic::coordinator_client_config(identity, &params.tls.pinned_fps, params.tls.trust_any_cert, &extra_ca, params.keepalive_secs)
+            nqvpn_proto::quic::coordinator_client_config(identity, &params.tls.pinned_fps, params.tls.trust_any_cert, &extra_ca, via.is_none(), params.keepalive_secs)
                 .map_err(|e| anyhow!("tls: {e}"))?,
         );
         match tokio::time::timeout(Duration::from_secs(10), ep.connect(sock, &host)?).await {
@@ -498,6 +506,7 @@ pub async fn run_member(
             keepalive_secs,
             heartbeat_secs,
             tls: cfg.tls.clone(),
+            resolve: cfg.resolve.clone(),
         };
         match run_session(&identity, params, view.clone(), facts.clone(), handle.clone()).await {
             Ok(()) => tracing::warn!("coordinator session ended; reconnecting"),

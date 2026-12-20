@@ -16,7 +16,7 @@ pub struct ClientConfig {
     pub token: Option<String>,
     #[serde(default)]
     pub token_file: Option<PathBuf>,
-    /// Dial another address for the coordinator:
+    /// Dial another address for the coordinator or a relay:
     /// `["<host>:<port>:<to-host>:<to-port>"]`. `--resolve` replaces it.
     #[serde(default)]
     pub resolve: Vec<String>,
@@ -91,6 +91,20 @@ impl TokenOverride {
     pub fn is_set(&self) -> bool {
         self.token.is_some() || self.token_file.is_some() || self.env.is_some()
     }
+}
+
+/// What a `resolve` rule redirects, given the coordinator's host and its
+/// ports, the relays as published now (name, address), and `relay_via`.
+/// None: nothing — a typo, or a relay that is not there yet.
+pub fn resolve_target(rule: &Resolve, coord: (&str, [u16; 2]), relays: &[(String, String)], via: Option<&crate::client::RelayVia>) -> Option<String> {
+    let one = std::slice::from_ref(rule);
+    if coord.1.iter().any(|p| Resolve::find(one, coord.0, *p).is_some()) {
+        return Some("the coordinator".into());
+    }
+    if let Some((name, _)) = relays.iter().find(|(_, addr)| Resolve::find_addr(one, addr).is_some()) {
+        return Some(format!("relay {name}"));
+    }
+    via.filter(|v| Resolve::find_addr(one, &v.addr).is_some()).map(|v| format!("the relay_via forwarder for {}", v.relay))
 }
 
 /// The permission bits of `path` that let group or others read it, if
@@ -259,6 +273,19 @@ mod tests {
         assert_eq!((r.len(), r[0].to_host.as_str()), (1, "g"));
         assert!(c.resolve(&["c:8443:g".to_string()]).is_err());
         assert!(ClientConfig::default().resolve(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_resolve_rule_is_matched_to_what_it_redirects() {
+        let relays = [("sg".to_string(), "sg.example:4444".to_string())];
+        let via = crate::client::RelayVia { relay: "sg".into(), addr: "fwd.example:44449".into() };
+        let target = |rule: &str| resolve_target(&rule.parse().unwrap(), ("c.example", [8443, 14433]), &relays, Some(&via));
+        assert_eq!(target("c.example:8443:f:1").as_deref(), Some("the coordinator"));
+        assert_eq!(target("c.example:14433:f:1").as_deref(), Some("the coordinator"));
+        assert_eq!(target("sg.example:4444:f:1").as_deref(), Some("relay sg"));
+        assert_eq!(target("fwd.example:44449:f:1").as_deref(), Some("the relay_via forwarder for sg"));
+        assert_eq!(target("sg.example:4445:f:1"), None, "another port");
+        assert_eq!(target("typo.example:8443:f:1"), None);
     }
 
     #[test]

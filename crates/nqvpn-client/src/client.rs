@@ -8,6 +8,7 @@ use nqvpn_endpoint::peers::{PeerTable, RoutePolicy};
 use nqvpn_endpoint::routes::{exclude_local, refused_prefixes, wanted_routes_with};
 use nqvpn_endpoint::tun::TunDevice;
 use nqvpn_proto::api::{JoinResponse, RelayEntry};
+use nqvpn_proto::joinapi::Resolve;
 use nqvpn_proto::control::{Heartbeat, Snapshot};
 use nqvpn_proto::identity::TlsIdentity;
 use nqvpn_proto::seal::StaticKeys;
@@ -76,7 +77,8 @@ pub struct Attached {
     /// The relay's published address — what reconcile compares.
     pub addr: String,
     pub cert_fp: String,
-    /// What was actually dialed: `addr`, or a forwarder (`--relay-via`).
+    /// What was actually dialed: `addr`, or where `--relay-via` and then
+    /// `--resolve` sent it.
     pub dialed: String,
 }
 
@@ -164,6 +166,9 @@ pub struct Client {
     pub prefer_recheck: Mutex<Duration>,
     /// Local override: dial this relay through a forwarder.
     relay_via: Mutex<Option<RelayVia>>,
+    /// Other addresses to dial for relays (`--resolve`), applied after
+    /// `relay_via`.
+    resolve: Mutex<Vec<Resolve>>,
     /// Underlay addresses that must never be routed into the tunnel.
     underlay: Mutex<Vec<IpAddr>>,
     /// The exit each family is currently sealed to, so a change of exit is
@@ -247,6 +252,7 @@ impl Client {
             preferred_relay: Mutex::new(preferred_relay.or_else(|| joined.preferred_relay.clone())),
             prefer_recheck: Mutex::new(Duration::from_secs(30)),
             relay_via: Mutex::new(None),
+            resolve: Mutex::new(Vec::new()),
             underlay: Mutex::new(Vec::new()),
             relay_addrs: Arc::new(Mutex::new(HashMap::new())),
             route_policy: Mutex::new(RoutePolicy::default()),
@@ -285,6 +291,20 @@ impl Client {
         *self.relay_via.lock().unwrap() = via;
     }
 
+    /// Dial other addresses for relays (`--resolve`). Applied to whatever
+    /// address was going to be dialed — a relay's published one, or the
+    /// `relay_via` forwarder's, so the two chain. The address a rule
+    /// replaces is never dialed.
+    pub fn set_resolve(&self, rules: Vec<Resolve>) {
+        *self.resolve.lock().unwrap() = rules;
+    }
+
+    /// `r` with the address to actually dial for it.
+    fn dialable(&self, mut r: RelayEntry) -> RelayEntry {
+        r.addr = Resolve::apply(&self.resolve.lock().unwrap(), &r.addr);
+        r
+    }
+
     /// The `relay_via` relay as a dialable entry — the fleet entry with the
     /// forwarder's address — when it is in the view.
     fn via_entry(&self) -> Option<RelayEntry> {
@@ -297,6 +317,7 @@ impl Client {
                 cert_fp: r.cert_fp.clone(),
             })
         })
+        .map(|e| self.dialable(e))
     }
 
     /// Start the pumps: TUN -> engine -> uplink, and the rekey sweep.
@@ -351,6 +372,10 @@ impl Client {
             let candidates: Vec<RelayEntry> = self.view.with(|s| {
                 s.relays.iter().map(|r| RelayEntry { relay_id: r.relay_id, name: r.name.clone(), addr: r.addr.clone(), cert_fp: r.cert_fp.clone() }).collect()
             });
+            // Reconcile compares a relay's published address, not the one
+            // dialed, or every pass would call the uplink stale.
+            let published: HashMap<NodeId, String> = candidates.iter().map(|r| (r.relay_id, r.addr.clone())).collect();
+            let candidates: Vec<RelayEntry> = candidates.into_iter().map(|r| self.dialable(r)).collect();
             if candidates.is_empty() {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
@@ -367,6 +392,7 @@ impl Client {
                     None => tracing::warn!(relay = %v.relay, "relay_via names a relay that is not in the fleet; ignoring it"),
                 }
             }
+            let through_via = picked.is_some();
             let picked = match picked {
                 Some(e) => Some(e),
                 None => choose_relay(&candidates, preferred.as_deref(), &self.identity, self.keepalive_secs).await,
@@ -386,12 +412,11 @@ impl Client {
             match nqvpn_session::dial(&entry.addr, &self.identity, Some(entry.cert_fp.clone()), &credential, self.keepalive_secs, self.mode, self.lanes, entry.relay_id, nqvpn_proto::types::Role::Relay, claims).await {
                 Ok(session) => {
                     self.counters.attaches.fetch_add(1, Ordering::Relaxed);
-                    // Reconcile compares the relay's published address, not
-                    // the forwarder's, or every pass would call it stale.
-                    let published = candidates.iter().find(|r| r.relay_id == entry.relay_id).map(|r| r.addr.clone()).unwrap_or_else(|| entry.addr.clone());
-                    let through_via = published != entry.addr;
+                    let published = published.get(&entry.relay_id).cloned().unwrap_or_else(|| entry.addr.clone());
                     if through_via {
                         tracing::info!(relay = %entry.name, forwarder = %entry.addr, "attached through the forwarder");
+                    } else if published != entry.addr {
+                        tracing::info!(relay = %entry.name, addr = %published, dialed = %entry.addr, "attached through a resolve rule");
                     } else {
                         tracing::info!(relay = %entry.name, addr = %entry.addr, "attached");
                     }
@@ -711,6 +736,21 @@ pub struct RelayAddr {
 }
 
 impl Client {
+    /// Every relay address that may be dialed, with a name for the log: the
+    /// fleet plus the relay_via forwarder, after `--resolve`. Under
+    /// route-all these are the transport hosts to keep off the tunnel.
+    pub fn relay_targets(&self, view: &Snapshot) -> Vec<(String, String)> {
+        let mut targets: Vec<(String, String)> = view.relays.iter().map(|r| (r.addr.clone(), r.name.clone())).collect();
+        if let Some(v) = self.relay_via.lock().unwrap().clone() {
+            targets.push((v.addr, format!("{} (forwarder)", v.relay)));
+        }
+        let rules = self.resolve.lock().unwrap();
+        for (addr, _) in &mut targets {
+            *addr = Resolve::apply(&rules, addr);
+        }
+        targets
+    }
+
     /// The IPs of every relay in the view, from the cache. Addresses not
     /// yet resolved, or due a refresh, are looked up in the background —
     /// never here: this runs on the reconcile path of a single-threaded
@@ -722,12 +762,7 @@ impl Client {
     fn relay_ips(&self, view: &Snapshot) -> (Vec<IpAddr>, bool) {
         let now = Instant::now();
         let (mut out, mut resolving) = (Vec::new(), false);
-        // Every relay, plus the relay_via forwarder: under route-all it is
-        // a transport host like any other and must stay off the tunnel.
-        let mut targets: Vec<(String, String)> = view.relays.iter().map(|r| (r.addr.clone(), r.name.clone())).collect();
-        if let Some(v) = self.relay_via.lock().unwrap().clone() {
-            targets.push((v.addr, format!("{} (forwarder)", v.relay)));
-        }
+        let targets = self.relay_targets(view);
         let mut cache = self.relay_addrs.lock().unwrap();
         cache.retain(|addr, _| targets.iter().any(|(a, _)| a == addr));
         for (addr, name) in &targets {
@@ -888,7 +923,7 @@ impl Client {
                         .find(|r| r.name == name)
                         .map(|r| RelayEntry { relay_id: r.relay_id, name: r.name.clone(), addr: r.addr.clone(), cert_fp: r.cert_fp.clone() })
                 });
-                (entry, "preferred relay")
+                (entry.map(|e| self.dialable(e)), "preferred relay")
             };
             if let Some(e) = entry {
                 if probe_rtt(&e, &self.identity, self.keepalive_secs).await.is_some() {

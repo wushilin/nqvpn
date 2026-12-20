@@ -327,7 +327,7 @@ Unset, every published prefix is accepted except ones wider than `/8`
 accepted (OS routes and the in-tunnel table alike); refusals are logged as
 warnings. `--route-all`'s catch-all is the client's own and unaffected.
 
-### Reaching the coordinator through a port forward
+### Reaching the coordinator or a relay through a port forward
 
 If the coordinator's address is blocked from where a client is, forward
 its two ports through a host that is not, and tell the client to dial that
@@ -345,6 +345,20 @@ The first rule is the HTTPS join (TCP), the second the QUIC control port
 token and the certificate check are unchanged, so the forward must pass
 bytes through, not terminate TLS. Redirected connections send no SNI, so
 the coordinator's name is not visible in the handshake.
+
+Relays work the same way, one rule per relay, matching the address it
+publishes:
+
+```sh
+  --resolve sg-relay.example.com:4444:cn-fwd.example.com:44449
+```
+
+A rule is binding: the address it replaces is never dialed, so while the
+forward is down the client uses another relay. `--relay-via` (below) is a
+preference instead: it picks one relay by name and falls back to its real
+address. Given both, `--relay-via` is applied first and `--resolve` to the
+result, so a rule can redirect the forwarder's address as well. Each
+address is redirected once; rules do not feed each other.
 
 ### Reaching a relay through a forwarder
 

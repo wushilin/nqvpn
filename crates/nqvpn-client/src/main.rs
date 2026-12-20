@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use nqvpn_client::client::{Client, ClientReconciler};
-use nqvpn_client::config::{warn_if_exposed, ClientConfig, TokenOverride};
+use nqvpn_client::config::{resolve_target, warn_if_exposed, ClientConfig, TokenOverride};
 use nqvpn_endpoint::tun::TunDevice;
 use nqvpn_proto::identity::TlsIdentity;
 use nqvpn_proto::joinapi::Resolve;
@@ -39,12 +39,14 @@ struct Cli {
     /// the config). Keep it mode 600.
     #[arg(long)]
     token_file: Option<PathBuf>,
-    /// Dial <TO-HOST>:<TO-PORT> whenever the coordinator is to be reached at
-    /// <HOST>:<PORT>, e.g. a port forward in front of a coordinator that is
-    /// blocked from here. The token, the coordinator's name and its
-    /// certificate check are unchanged; SNI is not sent. Repeat it: one for
-    /// the HTTPS port (TCP), one for the QUIC control port (UDP, 14433 by
-    /// default). Replaces the config's resolve.
+    /// Dial <TO-HOST>:<TO-PORT> whenever the coordinator or a relay is to be
+    /// reached at <HOST>:<PORT>, e.g. a port forward in front of one that is
+    /// blocked from here. The token and all certificate checks are
+    /// unchanged; the original name is not sent (SNI). Repeat it: one for
+    /// the coordinator's HTTPS port (TCP), one for its QUIC control port
+    /// (UDP, 14433 by default), one per relay (UDP). Applied once, after
+    /// --relay-via, so a rule can also match that forwarder. Replaces the
+    /// config's resolve.
     #[arg(long, value_name = "HOST:PORT:TO-HOST:TO-PORT")]
     resolve: Vec<String>,
     /// Send ALL traffic through the tunnel (like OpenVPN's redirect-gateway):
@@ -120,15 +122,8 @@ async fn run(cli: Cli) -> Result<i32> {
     member.resolve = cfg.resolve(&cli.resolve)?;
     let member = Arc::new(member);
     let (coord_host, coord_port) = nqvpn_proto::joinapi::parse_url(&member.coordinator)?;
-    for r in &member.resolve {
-        if r.host.eq_ignore_ascii_case(&coord_host) {
-            tracing::info!(rule = %r, "dialing another address for the coordinator");
-        } else {
-            tracing::warn!(rule = %r, coordinator = %coord_host, "this resolve rule is not for the token's coordinator; it has no effect");
-        }
-    }
     if !member.resolve.is_empty() && Resolve::find(&member.resolve, &coord_host, coord_port).is_none() {
-        tracing::warn!("no resolve rule for {coord_host}:{coord_port} (TCP): the join goes there directly");
+        tracing::info!("no resolve rule for {coord_host}:{coord_port} (TCP): the join goes there directly");
     }
     let relay_via = cfg.relay_via(cli.relay_via.as_deref())?;
     let identity = TlsIdentity::load_or_create(&cfg.state_dir, "nqvpn-client").context("loading TLS certificate")?;
@@ -206,8 +201,17 @@ async fn run(cli: Cli) -> Result<i32> {
     if let Some(v) = &relay_via {
         tracing::info!(relay = %v.relay, forwarder = %v.addr, "reaching this relay through a forwarder");
     }
+    let relays: Vec<(String, String)> = joined.relays.iter().map(|r| (r.name.clone(), r.addr.clone())).collect();
+    for r in &member.resolve {
+        match resolve_target(r, (&coord_host, [coord_port, joined.control_port]), &relays, relay_via.as_ref()) {
+            Some(what) => tracing::info!(rule = %r, "dialing another address for {what}"),
+            None => tracing::warn!(rule = %r, "this resolve rule matches neither the coordinator, nor a relay's current address, nor relay_via; it has no effect now"),
+        }
+    }
     client.set_relay_via(relay_via);
-    if !member.resolve.is_empty() && Resolve::find(&member.resolve, &coord_host, joined.control_port).is_none() {
+    client.set_resolve(member.resolve.clone());
+    let redirected = |port| Resolve::find(&member.resolve, &coord_host, port).is_some();
+    if redirected(coord_port) && !redirected(joined.control_port) {
         tracing::warn!("no resolve rule for {coord_host}:{} (UDP): the control session goes there directly", joined.control_port);
     }
     // The hosts actually dialed for the coordinator: join and control plane.

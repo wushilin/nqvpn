@@ -179,9 +179,9 @@ lookup key, not a bearer of configuration: the coordinator maps the
 secret to the member (network, name, role) and to everything the
 operator configured for it. Tokens do not expire; they are regenerated.
 A client may dial another address for the coordinator locally (`resolve` /
-`--resolve`, per `host:port`, join and control plane alike). Only the
-socket changes: name, pin and chain checks stay the coordinator's, and SNI
-is omitted on a redirected connection.
+`--resolve`, per `host:port`, join and control plane alike; relays too,
+§ Forwarders). Only the socket changes: name, pin and chain checks stay the
+coordinator's, and SNI is omitted on a redirected connection.
 The 32-bit node id is the wire identity, assigned by the coordinator at
 the member's first join, durable for the life of the record, never
 reused, and never written anywhere by a person.
@@ -428,6 +428,12 @@ the normal choice, and the client returns once it answers. The attached
 entry records the published address separately from the dialed one, so
 the reconcile check for a re-registered relay is unaffected. Under
 route-all the forwarder is an underlay host and pinned like a relay.
+
+`resolve` rules apply last, to whatever relay address is about to be
+dialed: the forwarder's from `relay_via`, or a published one. So the two
+chain, and a fallback from `relay_via` is redirected as well. A rule is one
+step (rules do not feed each other) and binding: the address it replaces is
+never dialed, and an unreachable target makes that relay unreachable.
 
 **Relay mesh.** Every relay connects to every relay; the **lower id
 dials**, pinned to the fingerprint the coordinator published for the

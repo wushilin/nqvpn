@@ -277,18 +277,17 @@ pub async fn run_session(
     facts: Arc<dyn LocalFacts>,
     handle: Arc<LinkHandle>,
 ) -> Result<()> {
-    let (host, port) = params
+    let host = params
         .control_addr
         .rsplit_once(':')
-        .map(|(h, p)| (h.trim_matches(|c| c == '[' || c == ']'), p.parse().unwrap_or(0)))
-        .unwrap_or(("coord", 0));
+        .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+        .unwrap_or("coord")
+        .to_string();
     // Only the socket moves: the certificate is still the coordinator's.
-    let via = nqvpn_proto::joinapi::Resolve::find(&params.resolve, host, port);
-    let host = host.to_string();
+    let via = nqvpn_proto::joinapi::Resolve::find_addr(&params.resolve, &params.control_addr);
     let addrs = tokio::task::spawn_blocking({
         let a = match via {
-            Some(r) if r.to_host.contains(':') => format!("[{}]:{}", r.to_host, r.to_port),
-            Some(r) => format!("{}:{}", r.to_host, r.to_port),
+            Some(r) => r.to_addr(),
             None => params.control_addr.clone(),
         };
         move || resolve(&a)

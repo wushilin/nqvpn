@@ -97,11 +97,12 @@ impl JoinTls {
 }
 
 /// `<host>:<port>:<to-host>:<to-port>` (`--resolve`): dial the second
-/// address whenever the coordinator is to be reached at the first — for a
-/// port forward in front of one that is blocked from here. Only the socket
-/// changes: the URL, the certificate's name and the pin stay the
-/// coordinator's. The one difference on the wire is that the handshake
-/// carries no SNI, since a name that is blocked is often blocked there too.
+/// address whenever the coordinator or a relay is to be reached at the
+/// first — for a port forward in front of one that is blocked from here.
+/// Only the socket changes: the URL, the certificate's name and the pin
+/// stay the original's. The one difference on the wire is that the
+/// handshake never carries the original name (SNI), since a name that is
+/// blocked is often blocked there too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolve {
     pub host: String,
@@ -148,6 +149,24 @@ impl Resolve {
     /// The first rule for `host:port`, if any.
     pub fn find<'a>(rules: &'a [Resolve], host: &str, port: u16) -> Option<&'a Resolve> {
         rules.iter().find(|r| r.port == port && r.host.eq_ignore_ascii_case(host))
+    }
+
+    /// The first rule for a `host:port` string, if any.
+    pub fn find_addr<'a>(rules: &'a [Resolve], addr: &str) -> Option<&'a Resolve> {
+        let (host, port) = addr.rsplit_once(':')?;
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        Self::find(rules, host, port.parse().ok()?)
+    }
+
+    /// What to dial for `addr`: where its rule points, or `addr` itself.
+    /// One step: the result is not looked up again.
+    pub fn apply(rules: &[Resolve], addr: &str) -> String {
+        Self::find_addr(rules, addr).map_or_else(|| addr.to_string(), Resolve::to_addr)
+    }
+
+    /// The address to dial instead, as `host:port`.
+    pub fn to_addr(&self) -> String {
+        if self.to_host.contains(':') { format!("[{}]:{}", self.to_host, self.to_port) } else { format!("{}:{}", self.to_host, self.to_port) }
     }
 }
 
@@ -355,6 +374,13 @@ mod tests {
         let rules = [r.clone(), v6];
         assert_eq!(Resolve::find(&rules, "Coord.Example", 8443), Some(&r));
         assert_eq!(Resolve::find(&rules, "coord.example", 14433), None, "the port is part of the match");
+        assert_eq!(Resolve::apply(&rules, "coord.example:8443"), "203.0.113.7:9443");
+        assert_eq!(Resolve::apply(&rules, "[fd00::1]:8443"), "[2001:db8::2]:9443");
+        for same in ["coord.example:8444", "other.example:8443", "garbage"] {
+            assert_eq!(Resolve::apply(&rules, same), same, "no rule, no change");
+        }
+        let hops: Vec<Resolve> = ["a:1:b:2", "b:2:c:3"].iter().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(Resolve::apply(&hops, "a:1"), "b:2", "rules do not feed each other");
         for bad in ["", "h:1", "h:1:g", "h:1:g:", "h:1:g:2:3", "h:x:g:2", ":1:g:2", "h:1::2", "h:0:g:2", "h:1:g:0", "fd00::1:8443:g:2", "https://h:1:g:2", "[h]:1:g:2"] {
             assert!(bad.parse::<Resolve>().is_err(), "{bad}");
         }

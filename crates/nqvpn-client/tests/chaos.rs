@@ -320,15 +320,20 @@ impl ClientHandle {
 
     /// With a specific token secret (after a rotation).
     async fn start_with_secret(coord_url: &str, node_id: NodeId, secret: &str) -> ClientHandle {
-        Self::start_full(coord_url, node_id, secret, None).await
+        Self::start_full(coord_url, node_id, secret, None, &[]).await
     }
 
     /// Reaching one relay through a forwarder (`--relay-via`).
     async fn start_via(coord_url: &str, node_id: NodeId, via: RelayVia) -> ClientHandle {
-        Self::start_full(coord_url, node_id, &secret_of(&format!("c{node_id}")), Some(via)).await
+        Self::start_full(coord_url, node_id, &secret_of(&format!("c{node_id}")), Some(via), &[]).await
     }
 
-    async fn start_full(coord_url: &str, node_id: NodeId, secret: &str, via: Option<RelayVia>) -> ClientHandle {
+    /// With `--resolve` rules, and maybe `--relay-via`.
+    async fn start_resolving(coord_url: &str, node_id: NodeId, via: Option<RelayVia>, rules: &[String]) -> ClientHandle {
+        Self::start_full(coord_url, node_id, &secret_of(&format!("c{node_id}")), via, rules).await
+    }
+
+    async fn start_full(coord_url: &str, node_id: NodeId, secret: &str, via: Option<RelayVia>, rules: &[String]) -> ClientHandle {
         let identity = TlsIdentity::generate(&format!("client{node_id}")).unwrap();
         let keys = StaticKeys::generate().unwrap();
         let mut m = (*member(coord_url, node_id, Role::Client)).clone();
@@ -340,6 +345,7 @@ impl ClientHandle {
         let client = Client::new(&joined, identity.clone(), keys.clone(), tun.clone(), routes.clone(), None, false, None);
         *client.prefer_recheck.lock().unwrap() = Duration::from_secs(2);
         client.set_relay_via(via);
+        client.set_resolve(rules.iter().map(|r| r.parse().unwrap()).collect());
         client.spawn_pumps();
         let tasks = vec![
             nqvpn_sync::spawn_reconciler(client.view.clone(), Arc::new(ClientReconciler(client.clone())), Duration::from_secs(1)),
@@ -1455,5 +1461,91 @@ async fn a_redirect_to_another_server_fails_the_certificate_pin() -> Result<()> 
     assert!(matches!(refused, Err(nqvpn_proto::joinapi::JoinError::Tls(_))), "{refused:?}");
     let right = nqvpn_proto::quic::cert_fingerprints_from_pem(w.coord().cert_pem.as_bytes());
     assert!(attempt(right).await?.is_ok(), "the same redirect works with the coordinator's own pin");
+    Ok(())
+}
+
+// ---- resolve: dialing another address for a relay ----
+
+/// A `--resolve` rule between two loopback ports.
+fn rule(from: u16, to: u16) -> String {
+    format!("127.0.0.1:{from}:127.0.0.1:{to}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resolve_rule_redirects_a_relay_and_its_real_address_is_never_dialed() -> Result<()> {
+    let (w, rp) = World::new(&[1, 2], &[10, 20]).await;
+    let _r1 = RelayHandle::start(&w.url(), 1, rp[0].1).await;
+    let r2 = RelayHandle::start(&w.url(), 2, rp[1].1).await;
+    w.coord().configure("c10", |s| s.preferred_relay = Some("r2".into()));
+    let fport = port();
+    let fwd = start_forwarder(fport, rp[1].1).await;
+    let (forward, real) = (format!("127.0.0.1:{fport}"), format!("127.0.0.1:{}", rp[1].1));
+    // The second rule is for a port nothing uses: it must change nothing.
+    let a = ClientHandle::start_resolving(&w.url(), 10, None, &[rule(rp[1].1, fport), rule(port(), 1)]).await;
+    let b = ClientHandle::start(&w.url(), 20).await;
+    all_pairs_reach(&[&a, &b], Duration::from_secs(20)).await?;
+    assert_eq!((a.attached_to(), a.dialed()), (Some(r2.node_id), Some(forward.clone())));
+    let targets: Vec<String> = a.client.view.with(|s| a.client.relay_targets(s)).into_iter().map(|(addr, _)| addr).collect();
+    assert!(targets.contains(&forward) && !targets.contains(&real), "route-all pins what is dialed: {targets:?}");
+    // Reconcile compares the published address: the session is not stale.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(a.attaches(), 1, "the redirected uplink is stable");
+
+    // The forward dies. r2 is up, and still preferred, but only reachable
+    // through the rule: the client goes to r1, not to r2 directly.
+    fwd.abort();
+    wait_until("a moves to r1", Duration::from_secs(40), || a.dialed() == Some(format!("127.0.0.1:{}", rp[0].1))).await?;
+    all_pairs_reach(&[&a, &b], Duration::from_secs(20)).await?;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_ne!(a.attached_to(), Some(r2.node_id), "r2's real address was not dialed");
+
+    // It comes back: the preferred relay is returned to, through the rule.
+    let _fwd = start_forwarder(fport, rp[1].1).await;
+    wait_until("a returns through the forward", Duration::from_secs(30), || a.dialed().as_deref() == Some(forward.as_str())).await?;
+    all_pairs_reach(&[&a, &b], Duration::from_secs(20)).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resolve_rule_to_the_wrong_relay_fails_the_certificate_pin() -> Result<()> {
+    let (w, rp) = World::new(&[1, 2], &[10]).await;
+    let _r1 = RelayHandle::start(&w.url(), 1, rp[0].1).await;
+    let r2 = RelayHandle::start(&w.url(), 2, rp[1].1).await;
+    w.coord().configure("c10", |s| s.preferred_relay = Some("r1".into()));
+    // r1's address leads to r2, whose certificate is not r1's.
+    let fport = port();
+    let _fwd = start_forwarder(fport, rp[1].1).await;
+    let a = ClientHandle::start_resolving(&w.url(), 10, None, &[rule(rp[0].1, fport)]).await;
+    wait_until("a attaches to r2 directly", Duration::from_secs(30), || a.attached_to() == Some(r2.node_id)).await?;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(a.dialed(), Some(format!("127.0.0.1:{}", rp[1].1)), "never attached through the misdirected rule");
+    Ok(())
+}
+
+/// relay_via picks the address, then resolve redirects it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_via_and_resolve_chain() -> Result<()> {
+    let (w, rp) = World::new(&[1], &[10, 20]).await;
+    let _r1 = RelayHandle::start(&w.url(), 1, rp[0].1).await;
+    // Nothing listens on the relay_via address itself; a rule leads from
+    // there to a forwarder. A second rule covers r1's published address.
+    let (unused, chained, fallback) = (port(), port(), port());
+    let fwd = start_forwarder(chained, rp[0].1).await;
+    let _fwd2 = start_forwarder(fallback, rp[0].1).await;
+    let via = RelayVia { relay: "r1".into(), addr: format!("127.0.0.1:{unused}") };
+    let a = ClientHandle::start_resolving(&w.url(), 10, Some(via), &[rule(unused, chained), rule(rp[0].1, fallback)]).await;
+    let b = ClientHandle::start(&w.url(), 20).await;
+    all_pairs_reach(&[&a, &b], Duration::from_secs(20)).await?;
+    let (chained_addr, fallback_addr) = (format!("127.0.0.1:{chained}"), format!("127.0.0.1:{fallback}"));
+    assert_eq!(a.dialed().as_deref(), Some(chained_addr.as_str()), "relay_via first, then resolve");
+
+    // relay_via's fallback is the fleet, and resolve applies there too.
+    fwd.abort();
+    wait_until("a falls back through the other rule", Duration::from_secs(40), || a.dialed().as_deref() == Some(fallback_addr.as_str())).await?;
+    all_pairs_reach(&[&a, &b], Duration::from_secs(20)).await?;
+
+    let _fwd = start_forwarder(chained, rp[0].1).await;
+    wait_until("a returns through the chain", Duration::from_secs(30), || a.dialed().as_deref() == Some(chained_addr.as_str())).await?;
+    all_pairs_reach(&[&a, &b], Duration::from_secs(20)).await?;
     Ok(())
 }

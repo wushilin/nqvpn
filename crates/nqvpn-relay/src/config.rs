@@ -46,7 +46,7 @@ pub struct RelayConfig {
     pub networks: Vec<NetworkCfg>,
 }
 
-/// One network: its token, nothing else.
+/// One network: its token, and optionally where to find its coordinator.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkCfg {
@@ -54,6 +54,10 @@ pub struct NetworkCfg {
     pub token: Option<String>,
     #[serde(default)]
     pub token_file: Option<PathBuf>,
+    /// Reach the coordinator at this URL (`https://host[:port][/context]`)
+    /// instead of the token's.
+    #[serde(default)]
+    pub coordinator_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -90,12 +94,23 @@ impl RelayConfig {
         Ok(cfg)
     }
 
+    /// Apply `--coordinator-url`, over the config's. Networks may belong
+    /// to different coordinators, so it is refused unless there is one.
+    pub fn override_coordinator_url(&mut self, url: &str) -> Result<()> {
+        let [net] = self.networks.as_mut_slice() else {
+            anyhow::bail!("--coordinator-url needs exactly one [[networks]] entry; with several, set coordinator_url in each");
+        };
+        net.coordinator_url = Some(nqvpn_proto::joinapi::coordinator_url(url).context("--coordinator-url")?);
+        Ok(())
+    }
+
     pub fn tls(&self) -> JoinTls {
         JoinTls { trust_any_cert: self.trust_any_cert, ca_pem: self.ca.clone(), ca_cert: self.ca_cert.clone(), pinned_fps: Vec::new() }
     }
 }
 
 impl NetworkCfg {
+    /// The token, with `coordinator_url` applied.
     pub fn token(&self) -> Result<Token> {
         let raw = if let Some(t) = &self.token {
             t.clone()
@@ -104,7 +119,11 @@ impl NetworkCfg {
         } else {
             anyhow::bail!("each [[networks]] entry needs token or token_file")
         };
-        Token::parse(&raw).map_err(|e| anyhow::anyhow!("{e}"))
+        let mut token = Token::parse(&raw).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(url) = &self.coordinator_url {
+            token.coordinator = nqvpn_proto::joinapi::coordinator_url(url).context("coordinator_url")?;
+        }
+        Ok(token)
     }
 }
 
@@ -129,6 +148,22 @@ mod tests {
         assert_eq!(cfg.networks[0].token().unwrap().secret, "a");
         assert_eq!(cfg.networks[1].token().unwrap().coordinator, "https://coord.example:8443");
         assert_eq!(cfg.state_dir, PathBuf::from("/var/lib/nqvpn-relay"));
+    }
+
+    #[test]
+    fn a_network_can_override_the_coordinator_url() {
+        let net = |url: &str| -> NetworkCfg { toml::from_str(&format!("token = \"{}\"\ncoordinator_url = \"{url}\"\n", tok("a"))).unwrap() };
+        let t = net("https://p.example/ctx/").token().unwrap();
+        assert_eq!((t.coordinator.as_str(), t.secret.as_str()), ("https://p.example/ctx", "a"));
+        assert!(net("p.example/ctx").token().is_err());
+
+        let entry = format!("[[networks]]\ntoken = \"{}\"\ncoordinator_url = \"https://p.example\"\n", tok("a"));
+        let mut one: RelayConfig = toml::from_str(&entry).unwrap();
+        one.override_coordinator_url("https://q.example/ctx/").unwrap();
+        assert_eq!(one.networks[0].token().unwrap().coordinator, "https://q.example/ctx", "the command line wins");
+        assert!(one.override_coordinator_url("q.example").is_err());
+        let mut two: RelayConfig = toml::from_str(&entry.repeat(2)).unwrap();
+        assert!(two.override_coordinator_url("https://q.example").is_err());
     }
 
     #[test]

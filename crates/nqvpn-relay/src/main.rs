@@ -24,6 +24,11 @@ struct Cli {
     /// Print a status line every N seconds (0 = off).
     #[arg(long, default_value_t = 0)]
     status_secs: u64,
+    /// Reach the coordinator at this URL instead of the one in the token,
+    /// e.g. https://vpn.example.net/nqvpn. Overrides the config's
+    /// coordinator_url; only for a relay with one [[networks]] entry.
+    #[arg(long, value_name = "URL")]
+    coordinator_url: Option<String>,
     #[command(flatten)]
     update: nqvpn_update::UpdateArgs,
 }
@@ -36,7 +41,11 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let cfg = Arc::new(RelayConfig::load(&cli.config)?);
+    let mut cfg = RelayConfig::load(&cli.config)?;
+    if let Some(url) = &cli.coordinator_url {
+        cfg.override_coordinator_url(url)?;
+    }
+    let cfg = Arc::new(cfg);
     let workers = if cfg.limits.workers == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2)
     } else {

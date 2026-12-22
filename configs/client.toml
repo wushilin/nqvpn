@@ -8,6 +8,9 @@
 token_file = "/etc/nqvpn/client.token"   # keep it chmod 600
 # token = "nqv1.…"                        # then keep this file chmod 600
 state_dir = "/var/lib/nqvpn-client"
+# Reach the coordinator here instead of at the token's URL, e.g. after it
+# moved behind a reverse proxy. --coordinator-url overrides it.
+# coordinator_url = "https://vpn.example.net/nqvpn"
 # tun_name = "nqvpn0"             # Linux: any name; macOS: utunN
 # The coordinator is verified by default: the token carries its
 # certificate fingerprint (self-signed), or it is checked against the

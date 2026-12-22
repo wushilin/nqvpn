@@ -475,10 +475,12 @@ $('#msg').onclick = () => { $('#msg').textContent = ''; };
 function msg(text, isErr) { const m = $('#msg'); m.textContent = text; m.className = isErr ? 'msg err' : 'msg';
   if (!isErr) setTimeout(() => { if (m.textContent === text) m.textContent = ''; }, 6000); }
 
+/** The path prefix this page was served under ('' at the root): the API is next to it. */
+const BASE = location.pathname.replace(/\/ui\/?$/, '');
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (opts.body && typeof opts.body !== 'string') { opts = { ...opts, body: JSON.stringify(opts.body) }; headers['Content-Type'] = 'application/json'; }
-  const r = await fetch(path, { ...opts, headers, credentials: 'same-origin' });
+  const r = await fetch(BASE + path, { ...opts, headers, credentials: 'same-origin' });
   if (r.status === 401) { showLogin(); throw new Error('signed out'); }
   if (!r.ok) {
     let detail = 'HTTP ' + r.status;
@@ -612,20 +614,20 @@ function showApp(user) { $('#login').hidden = true; $('#app').hidden = false; $(
 $('#loginForm').onsubmit = async e => {
   e.preventDefault(); $('#loginBtn').disabled = true; $('#loginErr').textContent = '';
   try {
-    const r = await fetch('/api/v1/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const r = await fetch(BASE + '/api/v1/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ user: $('#lu').value.trim(), password: $('#lp').value }), credentials: 'same-origin' });
     if (!r.ok) { let d = 'sign-in failed'; try { d = (await r.json()).error.message; } catch {} throw new Error(d); }
     const b = await r.json(); $('#lp').value = ''; showApp(b.user);
   } catch (err) { $('#loginErr').textContent = err.message; }
   finally { $('#loginBtn').disabled = false; }
 };
-$('#logout').onclick = async () => { try { await fetch('/api/v1/logout', { method: 'POST', credentials: 'same-origin' }); } catch {} showLogin(); };
+$('#logout').onclick = async () => { try { await fetch(BASE + '/api/v1/logout', { method: 'POST', credentials: 'same-origin' }); } catch {} showLogin(); };
 
 /* ---------- live feed ---------- */
 function setLive(state, text) { $('#dot').className = 'dot ' + state; $('#liveText').textContent = text; }
 function connectWs() {
   if (ws) return;
-  const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/v1/ws';
+  const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + BASE + '/api/v1/ws';
   setLive('', 'connecting');
   let sock;
   try { sock = new WebSocket(url); } catch { scheduleReconnect(); return; }
@@ -641,7 +643,7 @@ function connectWs() {
     ws = null;
     // A refused upgrade looks like any other drop; ask whether the
     // session is still good before retrying forever.
-    try { const r = await fetch('/api/v1/me', { credentials: 'same-origin' }); if (r.status === 401) { showLogin(); return; } } catch {}
+    try { const r = await fetch(BASE + '/api/v1/me', { credentials: 'same-origin' }); if (r.status === 401) { showLogin(); return; } } catch {}
     scheduleReconnect();
   };
   sock.onerror = () => {};
@@ -1472,7 +1474,7 @@ function showMember(st, m) {
 /* ---------- boot ---------- */
 setInterval(() => { $('#clock').textContent = new Date().toLocaleTimeString(); }, 1000);
 (async () => {
-  try { const me = await (await fetch('/api/v1/me', { credentials: 'same-origin' })).json(); if (me.user) { showApp(me.user); return; } } catch {}
+  try { const me = await (await fetch(BASE + '/api/v1/me', { credentials: 'same-origin' })).json(); if (me.user) { showApp(me.user); return; } } catch {}
   showLogin();
 })();
 </script>

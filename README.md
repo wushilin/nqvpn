@@ -268,9 +268,10 @@ fleet, MTU — when it joins.
 
 ```toml
 [listen]
-api  = "0.0.0.0:8443"        # HTTPS: the UI at /ui, the API at /api/v1/*
+api  = "0.0.0.0:8443"        # HTTPS: the UI at /nqvpn/ui, the API at /nqvpn/api/v1/*
+# context = "/nqvpn"          # the path prefix; the root is answered too
 quic = "0.0.0.0:14433"       # control plane; published to members at join
-# public_url = "https://coord.example.com:8443"   # written into every token
+# public_url = "https://coord.example.com:8443"   # written into every token, plus the context
 [state]
 dir = "/var/lib/nqvpn-coord" # nqvpn.db, signing key, self-signed certificate
 [admin]
@@ -282,7 +283,7 @@ password = "change-me"       # or password_hash = "$argon2id$…" from nqvpn-coo
 nqvpn-coord run --config configs/coordinator.toml
 ```
 
-**2. Open the UI** at `https://coord:8443/ui`, sign in, and follow the
+**2. Open the UI** at `https://coord:8443/nqvpn/ui`, sign in, and follow the
 wizard: *New network* (id, address space, defaults are fine) → *Add
 member*. A relay gets an address to advertise (`auto:4444` means "wherever
 it joins from"), optionally an overlay address and the LANs it routes; a
@@ -326,6 +327,54 @@ Unset, every published prefix is accepted except ones wider than `/8`
 (IPv4) or `/16` (IPv6). Set, only prefixes inside the list are routed and
 accepted (OS routes and the in-tunnel table alike); refusals are logged as
 warnings. `--route-all`'s catch-all is the client's own and unaffected.
+
+### The coordinator behind a reverse proxy
+
+The UI and API live under a context path, `/nqvpn` by default. Change it
+with `[listen] context` or `nqvpn-coord run --context /asdf` (slashes at
+either end are optional; `/` means no context). The same paths also answer
+at the root, so existing tokens and older members keep working.
+
+Set `public_url` to the proxy's address, and tokens name it with the
+context added: `https://vpn.example.net` becomes
+`https://vpn.example.net/nqvpn`. A `public_url` that already has a path is
+used as it is.
+
+```nginx
+location /nqvpn/ {
+    proxy_pass https://127.0.0.1:8443;       # the coordinator always speaks HTTPS
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;  # the UI's live feed
+    proxy_set_header Connection "upgrade";
+}
+```
+
+Existing tokens need not be reissued: a member can override the URL in its
+token and keep the token's secret and certificate fingerprint.
+
+```sh
+nqvpn-client --token-file /etc/nqvpn/client.token --coordinator-url https://vpn.example.net/nqvpn
+nqvpn-relay --config /etc/nqvpn/relay.toml --coordinator-url https://vpn.example.net/nqvpn
+# or in client.toml, or in a relay's [[networks]] entry:
+#   coordinator_url = "https://vpn.example.net/nqvpn"
+```
+
+The command line wins over the config file. A relay serving several
+networks sets it per entry; its flag is refused there as ambiguous.
+
+- **Forward the QUIC port as well.** The proxy carries only the join and
+  the UI. Members dial the control plane at the *same host name* on UDP
+  14433 (`public_quic_port` if it differs), so that port must reach the
+  coordinator, by a UDP forward if the proxy is another machine.
+- The proxy needs TLS 1.3 and a certificate members trust: a public one, or
+  `ca` / `coordinator_fp` on each member.
+- Members older than this feature ignore the path and join at the root.
+  Upgrade them before giving them a token for a proxy that forwards only
+  the context.
+- The coordinator sees every join as coming from the proxy. Give relays an
+  explicit address, not `auto:<port>`; the join and login rate limits are
+  shared by everyone behind the proxy.
 
 ### Reaching the coordinator or a relay through a port forward
 

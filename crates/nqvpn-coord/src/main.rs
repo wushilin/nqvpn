@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use nqvpn_coord::api;
-use nqvpn_coord::config::{load_coord_config, read_bearer_token};
+use nqvpn_coord::config::{load_coord_config, read_bearer_token, ContextPath};
 use nqvpn_coord::db::Db;
 use nqvpn_coord::signer::Keyring;
 use nqvpn_coord::state::{now_unix, AppState};
@@ -27,6 +27,11 @@ enum Cmd {
         /// Path to coordinator.toml
         #[arg(long, default_value = "/etc/nqvpn/coordinator.toml")]
         config: PathBuf,
+        /// Path prefix for the UI and API, e.g. /nqvpn; overrides
+        /// `[listen] context`. The root is always answered as well; "/"
+        /// means the root only.
+        #[arg(long)]
+        context: Option<ContextPath>,
     },
     /// Hash a password for `[admin] password_hash` (reads it from stdin
     /// if not given).
@@ -54,7 +59,7 @@ async fn main() -> Result<()> {
             .exit()
     };
     match cmd {
-        Cmd::Run { config } => run(config).await,
+        Cmd::Run { config, context } => run(config, context).await,
         Cmd::HashPassword { password } => {
             let pw = match password {
                 Some(p) => p,
@@ -72,8 +77,12 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn run(config_path: PathBuf) -> Result<()> {
+async fn run(config_path: PathBuf, context: Option<ContextPath>) -> Result<()> {
     let mut coord = load_coord_config(&config_path)?;
+    if let Some(c) = context {
+        coord.listen.context = c;
+    }
+    let ui_path = format!("{}/ui", coord.listen.context.as_str());
     nqvpn_coord::config::resolve_admin_password(&mut coord.admin)?;
     // Everything the coordinator writes is private: the database holds
     // member secrets in the clear, the state dir the signing key.
@@ -121,7 +130,7 @@ async fn run(config_path: PathBuf) -> Result<()> {
     state.set_coord_cert(identity.cert_pem(), coord_tls_is_self_signed);
     let loaded = db.load_all().context("loading networks from the database")?;
     if loaded.is_empty() {
-        tracing::info!(db = %db_path.display(), "no networks yet — create one in the UI at /ui");
+        tracing::info!(db = %db_path.display(), "no networks yet — create one in the UI at {ui_path}");
     }
     for (cfg, registry) in loaded {
         tracing::info!(
@@ -152,7 +161,7 @@ async fn run(config_path: PathBuf) -> Result<()> {
     )
     .await
     .context("building HTTPS config")?;
-    tracing::info!(%api_addr, "coordinator HTTPS API listening");
+    tracing::info!(%api_addr, ui = %ui_path, "coordinator HTTPS API listening");
     axum_server::bind_rustls(api_addr, tls)
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await?;

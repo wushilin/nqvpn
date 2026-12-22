@@ -28,7 +28,7 @@ pub enum JoinError {
     Resolve(String),
     #[error("could not connect to any address of {0}: {1}")]
     Connect(String, String),
-    #[error("coordinator URL must start with https:// (got {0:?})")]
+    #[error("not a usable coordinator URL, expected https://host[:port][/path] (got {0:?})")]
     BadUrl(String),
     #[error("tls: {0}")]
     Tls(String),
@@ -194,6 +194,31 @@ pub fn parse_url(url: &str) -> Result<(String, u16), JoinError> {
     Ok((host, port))
 }
 
+/// A coordinator URL typed by a person (`coordinator_url`), checked up
+/// front so a typo fails at startup rather than in the retry loop. A
+/// trailing slash is optional and dropped.
+pub fn coordinator_url(url: &str) -> Result<String, JoinError> {
+    let url = url.trim();
+    parse_url(url)?;
+    join_target(url)?;
+    Ok(url.trim_end_matches('/').to_string())
+}
+
+/// The `Host` header and request path of a join: the coordinator's API
+/// may live under a path (behind a reverse proxy). Both go into the
+/// request verbatim, so anything that could break out of it is refused.
+fn join_target(url: &str) -> Result<(&str, String), JoinError> {
+    let bad = || JoinError::BadUrl(url.to_string());
+    let rest = url.strip_prefix("https://").ok_or_else(bad)?;
+    if !rest.bytes().all(|b| b.is_ascii_graphic() && b != b'?' && b != b'#') {
+        return Err(bad());
+    }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = path.trim_matches('/');
+    let sep = if path.is_empty() { "" } else { "/" };
+    Ok((authority, format!("{sep}{path}/api/v1/join")))
+}
+
 /// The address a member dials for the QUIC control plane: the API host
 /// with the port the join response announced.
 pub fn control_addr(api_url: &str, control_port: u16) -> Result<String, JoinError> {
@@ -237,6 +262,7 @@ fn connect_any(host: &str, port: u16) -> Result<TcpStream, JoinError> {
 
 pub fn join(api: &str, req: &JoinRequest, tls: &JoinTls, resolve: &[Resolve]) -> Result<JoinResponse, JoinError> {
     let (host, port) = parse_url(api)?;
+    let (authority, path) = join_target(api)?;
     let body = serde_json::to_string(req)?;
     let via = Resolve::find(resolve, &host, port);
     let sock = match via {
@@ -253,7 +279,7 @@ pub fn join(api: &str, req: &JoinRequest, tls: &JoinTls, resolve: &[Resolve]) ->
     let mut stream = rustls::StreamOwned::new(conn, sock);
 
     let request = format!(
-        "POST /api/v1/join HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -362,6 +388,24 @@ mod tests {
         assert!(matches!(parse_url("coord.example:8443"), Err(JoinError::BadUrl(_))));
         assert_eq!(control_addr("https://coord.example:8443", 14433).unwrap(), "coord.example:14433");
         assert_eq!(control_addr("https://[fd00::1]:8443", 14433).unwrap(), "[fd00::1]:14433");
+    }
+
+    #[test]
+    fn a_join_goes_under_the_path_of_the_url() {
+        let t = |u: &'static str| join_target(u).unwrap();
+        assert_eq!(t("https://c.example:8443"), ("c.example:8443", "/api/v1/join".into()));
+        assert_eq!(t("https://c.example/"), ("c.example", "/api/v1/join".into()));
+        assert_eq!(t("https://c.example/nqvpn"), ("c.example", "/nqvpn/api/v1/join".into()));
+        assert_eq!(t("https://[fd00::1]:9/a/b/"), ("[fd00::1]:9", "/a/b/api/v1/join".into()));
+        for bad in ["http://c", "https://c/a b", "https://c/a\r\nX: y", "https://c/a?b", "https://c/a#b"] {
+            assert!(matches!(join_target(bad), Err(JoinError::BadUrl(_))), "{bad:?}");
+            assert!(coordinator_url(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["https://c.example/ctx", "https://c.example/ctx/", " https://c.example/ctx/ "] {
+            assert_eq!(coordinator_url(ok).unwrap(), "https://c.example/ctx");
+        }
+        assert!(coordinator_url("https:///ctx").is_err());
+        assert!(coordinator_url("c.example/ctx").is_err());
     }
 
     #[test]

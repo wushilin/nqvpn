@@ -19,3 +19,4 @@ state_dir = "/var/lib/nqvpn-relay"
 [[networks]]
 token_file = "/etc/nqvpn/relay.token"
 # token = "nqv1.…"
+# coordinator_url = "https://vpn.example.net/nqvpn"   # instead of the token's URL

@@ -15,7 +15,7 @@ use std::time::Duration;
 /// and hands it down at every join.
 #[derive(Debug, Clone)]
 pub struct MemberConfig {
-    /// `https://host[:port]`
+    /// `https://host[:port][/context]`
     pub coordinator: String,
     pub secret: String,
     pub tls: JoinTls,

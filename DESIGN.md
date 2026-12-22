@@ -182,11 +182,14 @@ A client may dial another address for the coordinator locally (`resolve` /
 `--resolve`, per `host:port`, join and control plane alike; relays too,
 § Forwarders). Only the socket changes: name, pin and chain checks stay the
 coordinator's, and SNI is omitted on a redirected connection.
+`coordinator_url` (client, or a relay's network entry) instead replaces the
+token's endpoint outright: name checks and SNI follow the new URL, while the
+token's secret and pin still apply.
 The 32-bit node id is the wire identity, assigned by the coordinator at
 the member's first join, durable for the life of the record, never
 reused, and never written anywhere by a person.
 
-- Join is `POST /api/v1/join` over HTTPS with `{secret, pubkey,
+- Join is `POST <endpoint>/api/v1/join` over HTTPS with `{secret, pubkey,
   cert_fingerprint}` — nothing else about the member, because the
   machine knows nothing else. The coordinator checks the secret and
   nothing about the machine: there is no pinning, no device lock.
@@ -259,7 +262,8 @@ control plane, so one URL in its config is enough.
 
 Admin access is a UI login (`[admin] user` + argon2 `password_hash`,
 session cookie, throttled per address) or a static `bearer_token` for
-scripts. All under `/api/v1/`:
+scripts. All under `/api/v1/`, served below the context path
+(`[listen] context`, default `/nqvpn`) and, for compatibility, at the root:
 
 | Route | Purpose |
 |---|---|
@@ -578,9 +582,10 @@ override from the coordinator.
 ### coordinator.toml
 ```toml
 [listen]
-api  = "0.0.0.0:8443"          # HTTPS: /ui and /api/v1/*
+api  = "0.0.0.0:8443"          # HTTPS: /ui and /api/v1/*, under the context and at the root
+# context = "/nqvpn"           # path prefix; also: run --context
 quic = "0.0.0.0:14433"         # QUIC control plane; published to members at join
-# public_url = "https://coord.example.com:8443"   # in every token; default: the browser's URL
+# public_url = "https://coord.example.com:8443"   # in every token, plus the context; default: the browser's host
 
 # [tls]                        # optional real certificate; unset = self-signed, generated
 # cert = "/etc/nqvpn/tls/fullchain.pem"

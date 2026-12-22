@@ -16,7 +16,7 @@ pub const PREFIX: &str = "nqv1.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
-    /// `https://host[:port]` of the coordinator.
+    /// `https://host[:port][/context]` of the coordinator.
     pub coordinator: String,
     pub secret: String,
     /// The coordinator's certificate fingerprint ("sha256:<hex>"), when

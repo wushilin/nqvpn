@@ -25,10 +25,15 @@ struct Api {
 }
 
 async fn spawn() -> Api {
+    spawn_with("").await
+}
+
+/// `listen` is extra lines for the `[listen]` section.
+async fn spawn_with(listen: &str) -> Api {
     let dir = tempfile::tempdir().unwrap();
     let hash = nqvpn_coord::auth::hash_password(PASSWORD).unwrap();
     let coord: CoordConfig = toml::from_str(&format!(
-        "[listen]\napi = \"127.0.0.1:0\"\n[state]\ndir = \"x\"\n[admin]\nuser = \"{USER}\"\npassword_hash = \"{hash}\"\n"
+        "[listen]\napi = \"127.0.0.1:0\"\n{listen}\n[state]\ndir = \"x\"\n[admin]\nuser = \"{USER}\"\npassword_hash = \"{hash}\"\n"
     ))
     .unwrap();
     let db = Arc::new(Db::open_memory().unwrap());
@@ -453,4 +458,72 @@ fn base64_std(b: &[u8]) -> String {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     STANDARD.encode(b)
+}
+
+fn location(r: &Resp) -> &str {
+    r.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| v.as_str()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn everything_is_served_under_the_context_and_at_the_root() {
+    for (listen, ctx) in [("", "/nqvpn"), ("context = \"a/b/\"", "/a/b"), ("context = \"/\"", "")] {
+        let api = spawn_with(listen).await;
+        let a = api.addr;
+        for prefix in ["", ctx] {
+            for ui in ["/ui", "/ui/"] {
+                assert_eq!(get(a, &format!("{prefix}{ui}"), &[]).await.status, 200, "{prefix}{ui}");
+            }
+            assert_eq!(get(a, &format!("{prefix}/api/v1/status"), &bearer()).await.status, 200);
+            let r = get(a, &format!("{prefix}/"), &[]).await;
+            assert_eq!((r.status, location(&r)), (307, "ui"));
+            // The session cookie stays under the prefix it was issued at.
+            let login = post(a, &format!("{prefix}/api/v1/login"), &[], r#"{"user":"admin","password":"s3cr3t-pw"}"#).await;
+            let set = &login.headers.iter().find(|(k, _)| k == "set-cookie").unwrap().1;
+            let path = if prefix.is_empty() { "/" } else { prefix };
+            assert!(set.contains(&format!("Path={path};")), "{set}");
+            // The live feed's origin check covers both places.
+            let cookie = login.cookie().unwrap();
+            let ws = get(a, &format!("{prefix}/api/v1/ws"), &[("Cookie", &cookie), ("Origin", "https://evil.example")]).await;
+            assert_eq!(ws.status, 403);
+        }
+        if !ctx.is_empty() {
+            let r = get(a, ctx, &[]).await;
+            assert_eq!((r.status, location(&r)), (307, format!("{}/ui", ctx.rsplit('/').next().unwrap()).as_str()));
+        }
+        assert_eq!(get(a, "/other/ui", &[]).await.status, 404);
+    }
+}
+
+#[tokio::test]
+async fn tokens_carry_the_public_url_and_the_context() {
+    for (listen, want) in [
+        ("", "https://localhost/nqvpn"),
+        ("context = \"/\"", "https://localhost"),
+        ("public_url = \"https://x.example\"", "https://x.example/nqvpn"),
+        ("public_url = \"https://x.example/\"\ncontext = \"vpn\"", "https://x.example/vpn"),
+        ("public_url = \"https://x.example/nqvpn/\"", "https://x.example/nqvpn"),
+        ("public_url = \"https://x.example/mapped\"", "https://x.example/mapped"),
+    ] {
+        let api = spawn_with(listen).await;
+        let a = api.addr;
+        post(a, "/api/v1/networks", &bearer(), r#"{"network_id":"n","ipv4_cidr":"10.0.0.0/16","settings":{}}"#).await;
+        let r = post(a, "/api/v1/networks/n/members", &bearer(), r#"{"name":"c1","role":"client"}"#).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let token = Token::parse(r.json()["token"].as_str().unwrap()).unwrap();
+        assert_eq!(token.coordinator, want, "{listen}");
+    }
+}
+
+#[test]
+fn a_context_is_normalized_or_refused() {
+    use nqvpn_coord::config::ContextPath;
+    for s in ["asdf", "/asdf", "asdf/", "/asdf/"] {
+        assert_eq!(s.parse::<ContextPath>().unwrap().as_str(), "/asdf");
+    }
+    for s in ["", "/"] {
+        assert_eq!(s.parse::<ContextPath>().unwrap().as_str(), "");
+    }
+    for s in ["a//b", "a b", "a?b", "{id}", "..", "a/../b", "ui", "/api/x"] {
+        assert!(s.parse::<ContextPath>().is_err(), "{s:?}");
+    }
 }

@@ -39,6 +39,12 @@ struct Cli {
     /// the config). Keep it mode 600.
     #[arg(long)]
     token_file: Option<PathBuf>,
+    /// Reach the coordinator at this URL instead of the one in the token,
+    /// e.g. https://vpn.example.net/nqvpn when it has moved behind a
+    /// reverse proxy. The QUIC control port is dialed at the same host.
+    /// Overrides the config's coordinator_url.
+    #[arg(long, value_name = "URL")]
+    coordinator_url: Option<String>,
     /// Dial <TO-HOST>:<TO-PORT> whenever the coordinator or a relay is to be
     /// reached at <HOST>:<PORT>, e.g. a port forward in front of one that is
     /// blocked from here. The token and all certificate checks are
@@ -119,6 +125,10 @@ async fn run(cli: Cli) -> Result<i32> {
         warn_if_exposed(&cli.config, "the config file");
     }
     let mut member = cfg.member_from(&token)?;
+    if let Some(url) = cfg.coordinator_url(cli.coordinator_url.as_deref())? {
+        tracing::info!(%url, token_url = %member.coordinator, "using this coordinator URL instead of the token's");
+        member.coordinator = url;
+    }
     member.resolve = cfg.resolve(&cli.resolve)?;
     let member = Arc::new(member);
     let (coord_host, coord_port) = nqvpn_proto::joinapi::parse_url(&member.coordinator)?;

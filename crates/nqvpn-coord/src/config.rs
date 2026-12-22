@@ -37,14 +37,21 @@ pub struct CoordConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenCfg {
-    /// HTTPS: `/api/v1/*` and `/ui`.
+    /// HTTPS: `/api/v1/*` and `/ui`, under `context` and at the root.
     pub api: String,
+    /// The path prefix the UI and API live under, for a reverse proxy
+    /// that shares its host with other things. The root keeps answering
+    /// too, for tokens issued before there was a context.
+    #[serde(default)]
+    pub context: ContextPath,
     /// QUIC control plane. Members dial the API host on this port, so
     /// it is published in the join response; nothing else configures it.
     #[serde(default = "d_quic")]
     pub quic: String,
     /// The URL members reach this coordinator at, written into every
-    /// token. Unset: the URL the operator's browser used for the UI.
+    /// token. Without a path, `context` is added; with one, it is used
+    /// as written (a proxy that maps another path here). Unset: the host
+    /// the operator's browser used for the UI, plus `context`.
     #[serde(default)]
     pub public_url: Option<String>,
     /// The UDP port members should dial for the control plane, when it
@@ -52,6 +59,54 @@ pub struct ListenCfg {
     /// their token's URL on this port.
     #[serde(default)]
     pub public_quic_port: Option<u16>,
+}
+
+/// A normalized path prefix: empty (the root), or `/seg[/seg...]` with no
+/// trailing slash. `nqvpn`, `/nqvpn` and `/nqvpn/` are all `/nqvpn`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ContextPath(String);
+
+impl ContextPath {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for ContextPath {
+    fn default() -> Self {
+        ContextPath("/nqvpn".into())
+    }
+}
+
+impl std::str::FromStr for ContextPath {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let trimmed = s.trim();
+        let inner = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        let inner = inner.strip_suffix('/').unwrap_or(inner);
+        if inner.is_empty() {
+            return Ok(ContextPath(String::new()));
+        }
+        for seg in inner.split('/') {
+            let ok = !matches!(seg, "" | "." | "..") && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b));
+            if !ok {
+                return Err(format!("context {s:?}: use letters, digits and - _ . ~, with / between segments"));
+            }
+        }
+        // These are the root's own paths.
+        if matches!(inner.split('/').next(), Some("api" | "ui")) {
+            return Err(format!("context {s:?} may not start with api or ui"));
+        }
+        Ok(ContextPath(format!("/{inner}")))
+    }
+}
+
+impl TryFrom<String> for ContextPath {
+    type Error = String;
+    fn try_from(s: String) -> std::result::Result<Self, String> {
+        s.parse()
+    }
 }
 
 fn d_quic() -> String {

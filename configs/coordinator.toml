@@ -3,10 +3,12 @@
 # database under state.dir.
 
 [listen]
-api  = "0.0.0.0:8443"        # HTTPS: the UI at /ui, the API at /api/v1/*
+api  = "0.0.0.0:8443"        # HTTPS: the UI at /nqvpn/ui, the API at /nqvpn/api/v1/*
+# context = "/nqvpn"          # the path prefix (also: run --context); the root is answered too
 quic = "0.0.0.0:14433"       # QUIC control plane; published to members at join
-# public_url = "https://coord.example.com:8443"   # written into every token;
-                                                  # default: the URL your browser used
+# public_url = "https://coord.example.com:8443"   # written into every token, with the
+                                                  # context added unless it has a path;
+                                                  # default: the host your browser used
 # public_quic_port = 14433     # only if a port-forward exposes quic on another port
 
 [state]

@@ -16,6 +16,12 @@ pub struct ClientConfig {
     pub token: Option<String>,
     #[serde(default)]
     pub token_file: Option<PathBuf>,
+    /// Reach the coordinator at this URL (`https://host[:port][/context]`)
+    /// instead of the token's: it moved, or is now behind a reverse
+    /// proxy. The token's secret and fingerprint still apply.
+    /// `--coordinator-url` overrides it.
+    #[serde(default)]
+    pub coordinator_url: Option<String>,
     /// Dial another address for the coordinator or a relay:
     /// `["<host>:<port>:<to-host>:<to-port>"]`. `--resolve` replaces it.
     #[serde(default)]
@@ -147,6 +153,7 @@ impl Default for ClientConfig {
         ClientConfig {
             token: None,
             token_file: None,
+            coordinator_url: None,
             resolve: Vec::new(),
             trust_any_cert: false,
             ca: None,
@@ -201,6 +208,14 @@ impl ClientConfig {
             None => Ok(None),
             Some(s) => s.parse().map(Some).map_err(|e| anyhow::anyhow!("relay_via {s:?}: {e}")),
         }
+    }
+
+    /// The coordinator URL that replaces the token's, if any: `cli` (from
+    /// `--coordinator-url`) first.
+    pub fn coordinator_url(&self, cli: Option<&str>) -> Result<Option<String>> {
+        cli.or(self.coordinator_url.as_deref())
+            .map(|u| nqvpn_proto::joinapi::coordinator_url(u).context("coordinator_url"))
+            .transpose()
     }
 
     /// The `resolve` rules: `cli` (from `--resolve`) if any, else the
@@ -263,6 +278,15 @@ mod tests {
         assert!(!m.tls.trust_any_cert);
         assert!(m.tls.pinned_fps.is_empty());
         assert_eq!(c.state_dir, d_state());
+    }
+
+    #[test]
+    fn a_coordinator_url_override_comes_from_the_command_line_else_the_config() {
+        let c: ClientConfig = toml::from_str("coordinator_url = \"https://p.example/ctx/\"\n").unwrap();
+        assert_eq!(c.coordinator_url(None).unwrap().as_deref(), Some("https://p.example/ctx"));
+        assert_eq!(c.coordinator_url(Some("https://q.example")).unwrap().as_deref(), Some("https://q.example"));
+        assert!(c.coordinator_url(Some("http://q.example")).is_err());
+        assert_eq!(ClientConfig::default().coordinator_url(None).unwrap(), None);
     }
 
     #[test]

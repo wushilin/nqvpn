@@ -3,7 +3,7 @@
 //! bearer token from `coordinator.toml`.
 
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, OriginalUri, Path, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
@@ -32,7 +32,26 @@ async fn ui() -> Html<&'static str> {
     Html(UI_HTML)
 }
 
+/// Everything, under the configured context and at the root: tokens
+/// issued before there was a context join at the root, and so do older
+/// members, which ignore the path in their token.
 pub fn router(state: Arc<AppState>) -> Router {
+    let context = state.coord.listen.context.as_str();
+    // Redirects are relative, so they also hold behind a proxy that maps
+    // some other path here.
+    let mut app = routes().route("/", get(|| async { axum::response::Redirect::temporary("ui") }));
+    if !context.is_empty() {
+        let last = context.rsplit('/').next().unwrap_or_default();
+        let to_ui = format!("{last}/ui");
+        app = app
+            .nest(context, routes())
+            .route(context, get(move || async move { axum::response::Redirect::temporary(&to_ui) }))
+            .route(&format!("{context}/"), get(|| async { axum::response::Redirect::temporary("ui") }));
+    }
+    app.layer(axum::middleware::from_fn_with_state(state.clone(), origin_guard)).with_state(state)
+}
+
+fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/join", post(join).layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT)))
         .route("/api/v1/login", post(login).layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT)))
@@ -55,9 +74,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/import", post(import))
         .route("/ui", get(ui))
         .route("/ui/", get(ui))
-        .route("/", get(|| async { axum::response::Redirect::temporary("/ui") }))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), origin_guard))
-        .with_state(state)
 }
 
 /// CSRF defense in depth (the session cookie is already SameSite=Strict):
@@ -67,7 +83,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// bearer token send no cookie and are not affected.
 async fn origin_guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Result<Response, ApiError> {
     let changes_state = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    let is_ws = req.uri().path() == "/api/v1/ws";
+    let is_ws = req.uri().path().ends_with("/api/v1/ws");
     if (changes_state || is_ws) && crate::auth::cookie_token(req.headers()).is_some() {
         if let Some(origin) = req.headers().get("origin") {
             let origin = origin.to_str().unwrap_or("null");
@@ -164,6 +180,7 @@ struct LoginReq {
 async fn login(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    OriginalUri(uri): OriginalUri,
     Json(req): Json<LoginReq>,
 ) -> Result<Response, ApiError> {
     let ip = peer.ip().to_string();
@@ -209,16 +226,25 @@ async fn login(
     let ttl = state.coord.admin.session_hours.max(1) * 3600;
     let (token, expires) = state.auth.open(&user, ttl);
     tracing::info!(%ip, %user, "admin logged in");
-    let cookie = format!("{}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={ttl}", crate::auth::COOKIE);
+    let cookie = format!("{}={token}; Path={}; HttpOnly; Secure; SameSite=Strict; Max-Age={ttl}", crate::auth::COOKIE, cookie_path(&uri));
     let body = Json(serde_json::json!({ "ok": true, "user": user, "expires_unix": expires }));
     Ok(([("set-cookie", cookie)], body).into_response())
 }
 
-async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+/// The session cookie's path: the prefix this request came in under, so
+/// other applications on a shared host are not sent the admin session.
+fn cookie_path(uri: &axum::http::Uri) -> &str {
+    match uri.path().split_once("/api/v1/") {
+        Some((prefix, _)) if !prefix.is_empty() => prefix,
+        _ => "/",
+    }
+}
+
+async fn logout(State(state): State<Arc<AppState>>, OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Response {
     if let Some(c) = crate::auth::cookie_token(&headers) {
         state.auth.close(&c);
     }
-    let cookie = format!("{}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0", crate::auth::COOKIE);
+    let cookie = format!("{}=; Path={}; HttpOnly; Secure; SameSite=Strict; Max-Age=0", crate::auth::COOKIE, cookie_path(&uri));
     ([("set-cookie", cookie)], Json(serde_json::json!({ "ok": true }))).into_response()
 }
 
@@ -268,12 +294,16 @@ pub fn live_frame(state: &AppState) -> Result<String, ApiError> {
         .map_err(|e| ApiError::internal(e.to_string()))
 }
 
-/// The URL that goes into tokens: configured, else the one the admin's
+/// The URL that goes into tokens: configured, else the host the admin's
 /// browser used to reach us — which is what members can reach too, in
-/// the common case.
+/// the common case. The context is added unless `public_url` already has
+/// a path of its own.
 fn public_url(state: &AppState, headers: &HeaderMap, uri: &axum::http::Uri) -> String {
+    let context = state.coord.listen.context.as_str();
     if let Some(u) = &state.coord.listen.public_url {
-        return u.trim_end_matches('/').to_string();
+        let u = u.trim().trim_end_matches('/');
+        let has_path = u.split_once("://").is_some_and(|(_, rest)| rest.contains('/'));
+        return if has_path { u.to_string() } else { format!("{u}{context}") };
     }
     // HTTP/1.1 carries the host in a header; HTTP/2 in the :authority
     // pseudo-header, which hyper exposes on the URI.
@@ -284,7 +314,7 @@ fn public_url(state: &AppState, headers: &HeaderMap, uri: &axum::http::Uri) -> S
         .map(str::to_string)
         .or_else(|| uri.authority().map(|a| a.to_string()))
         .unwrap_or_else(|| "localhost".into());
-    format!("https://{host}")
+    format!("https://{host}{context}")
 }
 
 async fn join(
